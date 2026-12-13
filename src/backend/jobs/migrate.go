@@ -133,7 +133,7 @@ func (s *Store) ImportLegacy(ctx context.Context) error {
 		r.Order = i
 		r.Domain, _ = utils.TrimAndGetMainDomain(d)
 		raw, _ := json.Marshal(r)
-		_, err = s.Redis.Eval(ctx, resultScript, []string{s.Prefix + "worker", s.key(t.ID, "results"), s.key(t.ID, "counts")}, s.owner, strconv.Itoa(i), raw, r.Status).Result()
+		_, err = s.Redis.Eval(ctx, resultScript, []string{s.Prefix + "worker", s.key(t.ID, "results"), s.key(t.ID, "counts"), s.key(t.ID, "meta")}, s.owner, strconv.Itoa(i), raw, r.Status).Result()
 		if err != nil {
 			return err
 		}

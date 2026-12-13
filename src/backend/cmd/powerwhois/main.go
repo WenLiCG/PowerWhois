@@ -2,16 +2,22 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"typonamer/client"
 )
 
@@ -19,16 +25,24 @@ const help = `PowerWhois: vendor-neutral domain queries. JSON is written only to
 Usage:
   powerwhois query [--mode whois|dns|mixed|proxy] [options] domain...
   powerwhois typo --domain example.com --types skipLetter,doubleLetter [--tlds net,org]
-  powerwhois tasks create [options] domain...
+  powerwhois tasks create [--name LABEL] [--evidence all|exceptions|none] [options] domain...
   powerwhois tasks list [--offset 0 --limit 100]
-  powerwhois tasks get|pause|resume|cancel|retry --id TASK_ID
-  powerwhois tasks results|export --id TASK_ID [--offset 0 --limit 1000] [--format json|csv]
+  powerwhois tasks get|pause|resume|cancel --id TASK_ID
+  powerwhois tasks retry --id TASK_ID [--key KEY]
+  powerwhois tasks wait --id TASK_ID [--interval 2]
+  powerwhois tasks results|export --id TASK_ID [--offset 0 --limit 1000] [--status not_found,unknown]
+  powerwhois tasks export --id TASK_ID --format csv [--all] [--status not_found]
 Options (flags precede domain arguments):
   --file PATH       One domain per line; - reads stdin (also accepts positional domains).
   --concurrency N   Workers (default 15, bounded by server configuration).
   --timeout N       Overall seconds per domain including retries (default 30, maximum 120).
   --retries N       Transient-query retries (default 0, maximum 5).
-  --key STRING     Idempotency key for task creation; reuse after a lost response.
+  --key STRING      Reuse after a lost create/retry response. Unkeyed retries create new tasks.
+  --name LABEL      Task name (up to 80 characters).
+  --evidence MODE   Raw response retention: all (default), exceptions, none. Omitted data is unrecoverable.
+  --interval N      Poll every 1..3600 seconds (default 2).
+  --status LIST     Comma-separated: registered, not_found, unknown, timeout, error.
+  --all             Verified completed CSV only. Write to a temporary file and keep only on exit 0.
   --json           Explicit JSON output (the default); errors go to stderr.
 Credentials: POWERWHOIS_QUERY_TOKEN or POWERWHOIS_TOKEN_FILE. Never pass a secret as a flag.
 Server: POWERWHOIS_URL (default http://127.0.0.1:8080); remote URLs require HTTPS.
@@ -40,11 +54,15 @@ Examples:
 Long tasks continue on the server after this process exits. Page cursors use input indexes;
 active pages may be empty. Re-read from offset 0 after completion for a complete export.
 CSV pages write nextOffset=N to stderr. Pass N as --offset; -1 marks the last page.
-Exit: 0 success; 2 usage/input; 3 authentication; 4 not found; 5 conflict; 1 transport/server.
+Exit: 0 success; 2 usage/input; 3 authentication; 4 not found; 5 conflict; 6 wait stopped before completion; 1 transport/server.
 A successful query can contain timeout/error results; inspect each result's status.
 `
 
 func run(args []string, in io.Reader, out, errOut io.Writer) int {
+	return runContext(context.Background(), args, in, out, errOut)
+}
+
+func runContext(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
 		fmt.Fprint(out, help)
 		return 0
@@ -75,12 +93,28 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	offset := fs.Int("offset", 0, "input-index cursor")
 	limit := fs.Int("limit", 100, "page size")
 	format := fs.String("format", "json", "json or csv")
+	name := fs.String("name", "", "task name")
+	evidence := fs.String("evidence", "", "raw response retention")
+	status := fs.String("status", "", "comma-separated statuses")
+	all := fs.Bool("all", false, "verified CSV export")
+	interval := fs.Int("interval", 2, "poll interval in seconds")
 	fs.Bool("json", true, "JSON output")
 	fs.Usage = func() { fmt.Fprint(errOut, help) }
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	provided := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { provided[f.Name] = true })
+	*status = client.ResultStatuses(*status)
+	if (provided["name"] || provided["evidence"]) && action != "create" ||
+		provided["status"] && (action != "results" && action != "export" || *status == "") ||
+		provided["interval"] && (action != "wait" || *interval < 1 || *interval > 3600) ||
+		*all && (action != "export" || *format != "csv" || provided["offset"]) ||
+		provided["key"] && (action != "create" && action != "retry" || strings.TrimSpace(*key) == "") {
+		fmt.Fprintln(errOut, "invalid task options; see --help")
 		return 2
 	}
 	method, path := "GET", ""
@@ -129,6 +163,12 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 		if *concurrency != 0 {
 			params["concurrency"] = *concurrency
 		}
+		if *name != "" {
+			params["name"] = *name
+		}
+		if *evidence != "" {
+			params["evidence"] = *evidence
+		}
 		body = params
 	case command == "typo":
 		method = "POST"
@@ -149,12 +189,18 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 			path = "/tasks/" + url.PathEscape(*id)
 		}
 		switch action {
-		case "get":
+		case "get", "wait":
 		case "list", "results", "export":
+			if *all {
+				break
+			}
 			if action != "list" {
 				path += "/" + action
 			}
 			path += fmt.Sprintf("?offset=%d&limit=%d", *offset, *limit)
+			if *status != "" {
+				path += "&status=" + url.QueryEscape(*status)
+			}
 			if action == "export" {
 				path += "&format=" + url.QueryEscape(*format)
 			}
@@ -174,7 +220,20 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, e)
 		return 2
 	}
-	data, headers, e := c.DoWithHeaders(context.Background(), method, path, body, *key)
+	var data []byte
+	var headers http.Header
+	exit := 0
+	switch {
+	case *all:
+		e = exportAll(ctx, c, path, *status, *limit, out, errOut)
+		if e == nil {
+			return 0
+		}
+	case action == "wait":
+		data, exit, e = waitTask(ctx, c, path, time.Duration(*interval)*time.Second)
+	default:
+		data, headers, e = c.DoWithHeaders(ctx, method, path, body, *key)
+	}
 	if e != nil {
 		fmt.Fprintln(errOut, e)
 		var apiErr *client.Error
@@ -207,13 +266,140 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 		}
 		data = append(data, '\n')
 	}
-	if _, e = out.Write(data); e != nil {
+	if n, err := out.Write(data); err != nil || n != len(data) {
 		fmt.Fprintln(errOut, "output write failed")
 		return 1
 	}
 	if csv {
 		fmt.Fprintf(errOut, "nextOffset=%d\n", nextOffset)
 	}
-	return 0
+	return exit
 }
-func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	cancel()
+	os.Exit(code)
+}
+
+func waitTask(ctx context.Context, c *client.Client, path string, interval time.Duration) ([]byte, int, error) {
+	for {
+		data, h, err := c.DoWithHeaders(ctx, http.MethodGet, path, nil, "")
+		delay := interval
+		if err != nil {
+			var apiErr *client.Error
+			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTooManyRequests {
+				return nil, 1, err
+			}
+			raw := strings.TrimSpace(h.Get("Retry-After"))
+			if n, e := strconv.ParseUint(raw, 10, 32); e == nil {
+				delay = max(delay, time.Duration(n)*time.Second)
+			} else if until, e := http.ParseTime(raw); e == nil {
+				delay = max(delay, time.Until(until))
+			}
+		} else {
+			var task struct{ State string }
+			if json.Unmarshal(data, &task) != nil {
+				return nil, 1, errors.New("invalid task response")
+			}
+			switch task.State {
+			case "completed":
+				return data, 0, nil
+			case "paused", "canceled", "failed":
+				return data, 6, nil
+			case "running", "queued":
+			default:
+				return nil, 1, errors.New("unexpected task state")
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, 1, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func exportAll(ctx context.Context, c *client.Client, path, status string, limit int, out, progress io.Writer) error {
+	data, h, err := c.DoWithHeaders(ctx, http.MethodGet, path, nil, "")
+	if err != nil {
+		return err
+	}
+	var task struct {
+		State            string
+		Total, Completed int
+		Counts           map[string]int
+	}
+	if !slices.Contains(strings.Split(h.Get("X-Task-Features"), ","), "verified-export") {
+		return errors.New("server lacks verified export; upgrade the server or use single-page export")
+	}
+	if json.Unmarshal(data, &task) != nil || task.State != "completed" || task.Total < 1 || task.Total != task.Completed {
+		return errors.New("--all requires a completed task with consistent totals")
+	}
+	expected := task.Total
+	if status != "" {
+		expected = 0
+		for _, s := range strings.Split(status, ",") {
+			expected += task.Counts[s]
+		}
+	}
+	var columns []string
+	written := 0
+	for offset := 0; offset != -1; {
+		uri := fmt.Sprintf("%s/export?format=csv&offset=%d&limit=%d", path, offset, limit)
+		if status != "" {
+			uri += "&status=" + url.QueryEscape(status)
+		}
+		page, h, err := c.DoWithHeaders(ctx, http.MethodGet, uri, nil, "")
+		if err != nil {
+			return err
+		}
+		total := strconv.Itoa(task.Total)
+		if h.Get("X-Task-State") != "completed" || h.Get("X-Task-Total") != total || h.Get("X-Task-Completed") != total ||
+			h.Get("X-Export-Consistency") != "complete" || h.Get("X-Export-Verified") != "page" ||
+			(status != "" && h.Get("X-Matched-Total") != strconv.Itoa(expected)) {
+			return errors.New("inconsistent or unverified export metadata")
+		}
+		next, err := strconv.Atoi(h.Get("X-Next-Offset"))
+		if err != nil || next != -1 && (next <= offset || next >= task.Total) {
+			return errors.New("invalid CSV pagination cursor")
+		}
+		// Validate records with the CSV parser, then forward original bytes to preserve quoted CRLFs.
+		page = bytes.TrimPrefix(page, []byte("\ufeff"))
+		reader := csv.NewReader(bytes.NewReader(page))
+		header, err := reader.Read()
+		if err != nil || columns != nil && !slices.Equal(columns, header) {
+			return errors.New("missing or changed CSV header")
+		}
+		if columns == nil {
+			columns = header
+		} else {
+			page = page[reader.InputOffset():]
+		}
+		rows, err := reader.ReadAll()
+		span := next - offset
+		if next == -1 {
+			span = task.Total - offset
+		}
+		written += len(rows)
+		if err != nil || h.Get("X-Result-Count") != strconv.Itoa(len(rows)) || len(rows) > limit || len(rows) > span ||
+			status == "" && len(rows) != span || written > expected || next == -1 && written != expected {
+			return errors.New("CSV records do not match verified result counts")
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if len(page) > 0 {
+			if page[len(page)-1] != '\n' {
+				page = append(page, '\n')
+			}
+			if n, e := out.Write(page); e != nil || n != len(page) {
+				return errors.New("CSV output write failed")
+			}
+		}
+		fmt.Fprintf(progress, "exported=%d/%d nextOffset=%d\n", written, expected, next)
+		offset = next
+	}
+	return nil
+}

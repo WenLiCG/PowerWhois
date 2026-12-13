@@ -6,16 +6,22 @@
                 <p>调整管理员账户、查询限额和服务接口。修改后请保存配置。</p>
             </div>
             <div class="settings-actions">
-                <q-btn flat no-caps color="primary" icon="refresh" label="放弃修改并重新读取" :disable="submitting || loadingSettings" @click="getSettings" />
+                <q-btn flat no-caps color="primary" icon="refresh" label="放弃修改并重新读取" :disable="submitting || loadingSettings" @click="reloadSettings" />
                 <q-btn unelevated no-caps color="primary" icon="save" label="保存配置" form="powerwhois-settings" type="submit" :loading="submitting" :disable="loadingSettings" />
             </div>
         </header>
+        <div v-if="dirty" class="save-strip">
+            <span v-if="conflict" role="alert">其他窗口已更新配置。当前修改已保留，请先核对再重新读取。</span>
+            <span v-else role="status">有未保存的修改</span>
+            <q-btn flat dense color="primary" label="重新读取" @click="reloadSettings" :disable="submitting || loadingSettings" />
+            <q-btn dense unelevated color="primary" label="保存" form="powerwhois-settings" type="submit" :loading="submitting" :disable="conflict || loadingSettings"/>
+        </div>
         <p v-if="loadFailed" class="settings-warning" role="alert">重新读取失败，已保留当前表单。请检查连接后重试。</p>
         <nav class="settings-nav" aria-label="设置目录">
             <a v-for="section in sections" :key="section.id" :href="'#' + section.id" @click.prevent="focusSection(section.id)">{{ section.name }}</a>
         </nav>
 
-        <q-form id="powerwhois-settings" @validation-error="showValidationError" @submit="onSubmit">
+        <q-form id="powerwhois-settings" :inert="submitting || loadingSettings" @validation-error="showValidationError" @submit="onSubmit">
             <!-- 管理员与日志 -->
             <q-card flat class="workspace-card q-mb-md">
                 <q-card-section class="settings-section">
@@ -207,7 +213,7 @@
                         <div class="col-12 col-sm-4">
                             <q-toggle
                                 v-model="settings.retryOnTimeout"
-                                label="网页与旧批量开启超时重试"
+                                label="即时查询超时自动重试（兼容旧批量入口）"
                                 aria-label="超时重试"
                                 checked-icon="check"
                                 color="primary"
@@ -596,6 +602,7 @@
                                 <td class="text-left text-weight-medium">{{ apiItem.apiName }}</td>
                                 <td class="text-left">
                                     <q-badge v-if="apiItem.apiUrl" color="primary" outline>已填写新地址（保存后生效）</q-badge>
+                                    <q-badge v-else-if="apiItem.templateInvalid" color="negative">接口已停用，地址缺少 {domain}</q-badge>
                                     <q-badge v-else-if="apiItem.urlConfigured" color="teal-8" outline>已配置（地址安全隐藏）</q-badge>
                                     <q-badge v-else color="negative" outline>未配置地址</q-badge>
                                 </td>
@@ -620,7 +627,7 @@
                 <q-card-section class="settings-section row items-center">
                     <div>
                         <h2 id="settings-whois" tabindex="-1">自定义 WHOIS 查询接口</h2>
-                        <p>网页、批量任务、CLI 和 MCP 均可按名称调用。</p>
+                        <p>同一主机的自定义查询共享 RDAP 每秒速率上限，当前配置为 {{ settings.rdapRate }} 次/秒。接口并发数另行生效。</p>
                     </div>
                     <q-space />
                     <q-btn unelevated no-caps color="primary" size="sm" icon="add" label="添加查询接口" @click="openAddWhoisApiDialog()" />
@@ -649,6 +656,7 @@
                                 <td class="text-left text-weight-medium">{{ apiItem.apiName }}</td>
                                 <td class="text-left">
                                     <q-badge v-if="apiItem.apiUrl" color="primary" outline>已填写新地址（保存后生效）</q-badge>
+                                    <q-badge v-else-if="apiItem.templateInvalid" color="negative">接口已停用，地址缺少 {domain}</q-badge>
                                     <q-badge v-else-if="apiItem.urlConfigured" color="teal-8" outline>已配置（地址安全隐藏）</q-badge>
                                     <q-badge v-else color="negative" outline>未配置地址</q-badge>
                                 </td>
@@ -716,7 +724,7 @@
                         v-model="inputRegisterApiData.apiUrl"
                         type="textarea"
                         autogrow
-                        label="API URL（使用 {domain} 代表域名）"
+                        label="API URL（必须包含 {domain}，留空沿用原地址）"
                         placeholder="https://registrar.example/api/register?domain={domain}"
                         hint="已有同名接口留空表示保持原地址；新建或修改接口名称时必须填写完整 HTTP(S) 地址（不含账号密码与 # 片段）"
                     />
@@ -808,7 +816,7 @@
                         v-model="inputWhoisApiData.apiUrl"
                         type="textarea"
                         autogrow
-                        label="API URL（使用 {domain} 代表域名）"
+                        label="API URL（必须包含 {domain}，留空沿用原地址）"
                         placeholder="https://whois.example/api?domain={domain}"
                         hint="已有同名接口留空表示保持原地址；新建或修改接口名称时必须填写完整 HTTP(S) 地址"
                     />
@@ -877,7 +885,7 @@ defineOptions({
     name: "AdminSetting"
 });
 
-import { nextTick, ref, onMounted } from "vue";
+import { computed, nextTick, ref, onMounted } from "vue";
 import { useQuasar, is, date } from "quasar";
 import { api } from "boot/axios";
 import { useSettingStore } from "src/stores/settingStore";
@@ -988,6 +996,43 @@ async function togglePassword() {
     }
 }
 
+const baseline = ref("");
+const conflict = ref(false);
+const snapshot = computed(() => JSON.stringify([settings.value, ccTldOptions.value, selectedCcTlds.value]));
+const dirty = computed(() => Boolean(baseline.value && baseline.value !== snapshot.value));
+defineExpose({ dirty });
+
+function applySettings(data) {
+    settings.value = data;
+    savedProxyHost = data.socketProxyHost || "";
+    savedUsername = data.authUsername;
+    showAdminPassword.value = false;
+    settings.value.secretActions = { authPassword: "keep", jwtSecretKey: "keep", socketProxyPassword: "keep" };
+    settings.value.globalProxyTldsInput = settings.value.globalProxyTlds ? settings.value.globalProxyTlds.join("\n") : "";
+    settings.value.mixedProxyTldsInput = settings.value.mixedProxyTlds ? settings.value.mixedProxyTlds.join("\n") : "";
+    settings.value.mixedDnsTldsInput = settings.value.mixedDnsTlds ? settings.value.mixedDnsTlds.join("\n") : "";
+
+    selectedCcTlds.value = [];
+    ccTldOptions.value = [];
+    if (settings.value.typoDefaultCcTlds) {
+        settings.value.typoDefaultCcTlds.forEach((tld) => {
+            if (tld.isSelected) {
+                selectedCcTlds.value.push(tld.tld);
+            }
+            ccTldOptions.value.push(tld.tld);
+        });
+    }
+
+    settings.value.typoCustomizedReplacesInput = settings.value.typoCustomizedReplaces
+        ? settings.value.typoCustomizedReplaces.join("\n")
+        : "";
+    baseline.value = snapshot.value;
+    conflict.value = false;
+}
+function reloadSettings() {
+    if (!dirty.value) return getSettings();
+    $q.dialog({title:"放弃未保存的修改？",message:"重新读取会覆盖本页的修改。",cancel:"继续编辑",ok:"放弃并重新读取"}).onOk(getSettings);
+}
 function getSettings() {
     if (loadingSettings.value || submitting.value) return;
     loadingSettings.value = true;
@@ -996,29 +1041,7 @@ function getSettings() {
     api.get("/admin/setting")
         .then((response) => {
             if (response.data) {
-                settings.value = response.data;
-                savedProxyHost = response.data.socketProxyHost || "";
-                savedUsername = response.data.authUsername;
-                showAdminPassword.value = false;
-                settings.value.secretActions = { authPassword: "keep", jwtSecretKey: "keep", socketProxyPassword: "keep" };
-                settings.value.globalProxyTldsInput = settings.value.globalProxyTlds ? settings.value.globalProxyTlds.join("\n") : "";
-                settings.value.mixedProxyTldsInput = settings.value.mixedProxyTlds ? settings.value.mixedProxyTlds.join("\n") : "";
-                settings.value.mixedDnsTldsInput = settings.value.mixedDnsTlds ? settings.value.mixedDnsTlds.join("\n") : "";
-
-                selectedCcTlds.value = [];
-                ccTldOptions.value = [];
-                if (settings.value.typoDefaultCcTlds) {
-                    settings.value.typoDefaultCcTlds.forEach((tld) => {
-                        if (tld.isSelected) {
-                            selectedCcTlds.value.push(tld.tld);
-                        }
-                        ccTldOptions.value.push(tld.tld);
-                    });
-                }
-
-                settings.value.typoCustomizedReplacesInput = settings.value.typoCustomizedReplaces
-                    ? settings.value.typoCustomizedReplaces.join("\n")
-                    : "";
+                applySettings(response.data);
             } else {
                 loadFailed.value = true;
             }
@@ -1236,6 +1259,10 @@ function validateCustomApiPayload(name, urlValue, keepExistingUrl, positiveList,
         $q.notify({ position: "top", type: "negative", message: "新建接口或修改接口名称时必须填写 API URL" });
         return null;
     }
+    if (cleanUrl && !cleanUrl.includes("{domain}")) {
+        $q.notify({ type: "negative", message: "API URL 必须含有 {domain}，例如 /lookup?name={domain}" });
+        return null;
+    }
     if (cleanUrl) {
         try {
             const parsed = new URL(cleanUrl.replaceAll("{domain}", "example.com"));
@@ -1358,6 +1385,7 @@ function updateRegisterApi() {
     if (targetApi) {
         targetApi.apiName = checked.apiName;
         targetApi.apiUrl = checked.apiUrl;
+        if (checked.apiUrl) targetApi.templateInvalid = false;
         targetApi.urlConfigured = Boolean(checked.apiUrl || canKeepExistingUrl);
         targetApi.successText = checked.pos;
         targetApi.failText = checked.neg;
@@ -1471,6 +1499,7 @@ function updateWhoisApi() {
     if (targetApi) {
         targetApi.apiName = checked.apiName;
         targetApi.apiUrl = checked.apiUrl;
+        if (checked.apiUrl) targetApi.templateInvalid = false;
         targetApi.urlConfigured = Boolean(checked.apiUrl || canKeepExistingUrl);
         targetApi.freeText = checked.pos;
         targetApi.takenText = checked.neg;
@@ -1520,25 +1549,21 @@ async function onSubmit() {
         };
         if (!(await confirmProxyPasswordReuse(payload, false))) return;
         const { data } = await api.put("/admin/setting", payload);
-        settings.value.socketProxyHost = data.socketProxyHost || "";
-        savedProxyHost = settings.value.socketProxyHost;
-        settings.value.socketProxyPort = data.socketProxyPort || 0;
-        settings.value.socketProxyAuth = Boolean(data.socketProxyAuth);
-        settings.value.authPassword = "";
-        settings.value.socketProxyPassword = "";
-        settings.value.jwtSecretKey = "";
-        settings.value.secretActions = { authPassword: "keep", jwtSecretKey: "keep", socketProxyPassword: "keep" };
-        settings.value.secrets = data.secrets;
-        for (const key of ["whoisApis", "registerApis"]) settings.value[key] = data[key];
-        if (payload.secretActions.authPassword === "set" || data.authUsername !== savedUsername) {
+        const credentialsChanged = payload.secretActions.authPassword === "set" || data.authUsername !== savedUsername;
+        applySettings(data);
+        if (credentialsChanged) {
             emit("credentials-changed");
             return;
         }
         settingStore.updateSetting(data);
         $q.notify({ position: "top", type: "positive", message: "系统配置保存成功" });
     } catch (error) {
+        if (error.response?.status === 409) {
+            conflict.value = true;
+            return;
+        }
         $q.notify({
-            position: "top",
+            position: "bottom",
             type: "negative",
             message:
                 error.response?.status === 400 && typeof error.response.data === "string"
@@ -1556,6 +1581,8 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.save-strip { position: sticky; top: 0; z-index: 4; display: flex; align-items: center; gap: 10px; background: #fff8e4; color: #604718; border-bottom: 1px solid #e7d9b7; padding: 8px 12px; flex-wrap: wrap; }
+.save-strip span { flex: 1 1 118px; }
 .settings-header, .settings-actions, .password-controls {
     display: flex;
     align-items: center;

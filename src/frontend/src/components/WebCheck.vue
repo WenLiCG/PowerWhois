@@ -10,17 +10,18 @@
                     <label for="web-domains" class="section-label">域名列表</label>
                     <div class="input-tools">
                         <q-btn flat dense no-caps icon="auto_fix_high" label="整理去重" :disable="webStore.busy || !domainInput" @click="cleanDomainInput" />
+                        <q-btn flat dense no-caps label="从网址提取" :disable="webStore.busy || !domainInput" @click="preview = previewDomains(domainInput)" />
                         <q-btn flat dense no-caps icon="clear_all" label="清空" :disable="webStore.busy || !domainInput" @click="domainInput = ''" />
                     </div>
                 </div>
-                <q-input id="web-domains" outlined v-model="domainInput" type="textarea" rows="4" class="domain-textarea"
+                <q-input for="web-domains" outlined v-model="domainInput" type="textarea" rows="4" class="domain-textarea"
                     aria-label="查询域名列表" aria-describedby="domain-format" autocomplete="off" autocapitalize="none" spellcheck="false"
                     placeholder="example.com&#10;example.org&#10;例子.中国" :disable="webStore.busy"
                     @keydown.ctrl.enter.prevent="queryDomains()" @keydown.meta.enter.prevent="queryDomains()" />
                 <div class="editor-footnote">
-                    <span id="domain-format">每行一个域名，支持中文域名。</span>
+                    <span id="domain-format">每行一个域名，支持中文。按注册主域合并查询。</span>
                     <span :class="{ 'text-negative': uniqueInputCount > settingStore.webCheckDomainLimit }">
-                        已输入 {{ uniqueInputCount }} / {{ settingStore.webCheckDomainLimit }}
+                        已输入 {{ uniqueInputCount }} 个不同写法，最多 {{ settingStore.webCheckDomainLimit }} 个
                     </span>
                 </div>
             </section>
@@ -46,6 +47,26 @@
         <p v-if="otherTabBusy" class="busy-message" role="status">Typo 查询正在进行。完成后即可开始新的网页查询。</p>
     </q-card>
 
+    <q-dialog :model-value="!!preview" @hide="preview = null">
+        <q-card v-if="preview" class="preview-card">
+            <q-card-section>
+                <h2 class="text-h6 q-ma-none">提取预览</h2>
+                <p>每行一个 HTTP(S) 网址，或用逗号、空格分隔的纯域名。只替换输入，不会立即查询。</p>
+                <div v-if="preview.invalid.length" role="alert" class="text-negative">
+                    请先修正这些行，检查是否含邮箱、IP、路径或无效网址。
+                    <div v-for="item in preview.invalid" :key="item.line">第 {{ item.line }} 行 · {{ item.raw }}</div>
+                </div>
+                <div v-else>去重后 {{ preview.domains.length }} 个域名</div>
+                <pre v-if="preview.domains.length" class="raw-response-box">{{ preview.domains.join("\n") }}</pre>
+            </q-card-section>
+            <q-card-actions align="right">
+                <q-btn flat label="取消" v-close-popup />
+                <q-btn unelevated color="primary" label="替换输入" :disable="!!preview.invalid.length || !preview.domains.length || webStore.busy"
+                    @click="domainInput = preview.domains.join('\n')" v-close-popup />
+            </q-card-actions>
+        </q-card>
+    </q-dialog>
+
     <CheckedResult v-if="webCheckDomains.length" :domainResults="webCheckDomains" :resultType="resultType" :queryType="queryType" :registerType="registerType" />
     <section v-else class="results-placeholder" aria-label="查询结果">
         <q-icon name="manage_search" size="32px" aria-hidden="true" /><div><h2>查询结果</h2><p>提交后，域名状态与查询详情将在这里显示。</p></div>
@@ -60,7 +81,7 @@ defineOptions({
 import { ref, computed, watchEffect } from "vue";
 import { useQuasar } from "quasar";
 import { submitQuery, stopQuery } from "src/utils/websocketHandler";
-import { isPlainDomainInput, normalizeDomainInput } from "src/utils/domainInput";
+import { isPlainDomainInput, normalizeDomainInput, previewDomains } from "src/utils/domainInput";
 import { useTokenStore } from "src/stores/tokenStore";
 import { useWebStore } from "src/stores/webStore";
 import { useSettingStore } from "src/stores/settingStore";
@@ -72,6 +93,7 @@ import CheckedResult from "src/components/modules/CheckedResult.vue";
 const $q = useQuasar();
 
 const webCheckDomains = ref([]);
+const preview = ref(null);
 
 const tokenStore = useTokenStore();
 const webStore = useWebStore();
@@ -121,7 +143,7 @@ function cleanDomainInput() {
     const removed = entries.length - deduped.length;
     domainInput.value = deduped.join("\n");
     $q.notify({
-        position: "top",
+        position: "bottom",
         type: "positive",
         message: removed > 0 ? `已整理完成，移除 ${removed} 个重复或空白项` : "列表已整理"
     });
@@ -132,7 +154,7 @@ function queryDomains() {
     const rawEntries = parseRawEntries(domainInput.value);
     if (rawEntries.length === 0) {
         $q.notify({
-            position: "top",
+            position: "bottom",
             type: "warning",
             message: "请先输入需要查询的域名"
         });
@@ -142,7 +164,7 @@ function queryDomains() {
     for (const { value: item, line } of rawEntries) {
         if (!isPlainDomainInput(item)) {
             $q.notify({
-                position: "top",
+                position: "bottom",
                 type: "warning",
                 message: `第 ${line} 行“${item.slice(0, 40)}”格式无效，请输入纯域名（如 example.com）`
             });
@@ -154,7 +176,7 @@ function queryDomains() {
 
     if (dedupedList.length > settingStore.webCheckDomainLimit) {
         $q.notify({
-            position: "top",
+            position: "bottom",
             type: "warning",
             message: `去重后共 ${dedupedList.length} 个域名，单次最多查询 ${settingStore.webCheckDomainLimit} 个，请分批或使用“批量任务”`
         });

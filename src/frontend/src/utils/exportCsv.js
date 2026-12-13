@@ -15,8 +15,9 @@ function encodeCsvValue(value) {
     return safe;
 }
 
-export function buildWebResultsCsv(rows, includeTypo = false) {
+export function buildWebResultsCsv(rows, includeTypo = false, includeRegistrar = false) {
     const headers = ["Domain", ...(includeTypo ? ["Typo Type"] : []), "Status", "Lookup Type", "Created Date", "Expiry Date", "Domain Status", "Name Server", "Error Info"];
+    if (includeRegistrar) headers.push("Registrar");
     const lines = [headers.join(",")];
     for (const row of rows) {
         const ns = Array.isArray(row.nameServer) ? row.nameServer.filter((n) => n && n !== "N/A").join(",") : "";
@@ -31,6 +32,7 @@ export function buildWebResultsCsv(rows, includeTypo = false) {
             ns,
             row.errorInfo || ""
         ];
+        if (includeRegistrar) fields.push(row.registrar || "");
         lines.push(fields.map(encodeCsvValue).join(","));
     }
     return "\ufeff" + lines.join("\n") + "\n";

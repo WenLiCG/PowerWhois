@@ -1,28 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
+import { readExport } from '../src/utils/taskExport.js';
 
-const source = fs.readFileSync(new URL('../src/components/BulkCheck.vue', import.meta.url), 'utf8');
-const code = source.slice(source.indexOf('async function exportResults()'), source.indexOf('onMounted('));
-
-async function exportPages(pages) {
-  const offsets = [], errors = [];
-  let downloaded = false, blob;
-  const ctx = {
-    exporting: {value: false}, task: {value: {id: 'large-task', state: 'canceled'}},
-    showError: error => errors.push(error), Blob, setTimeout: () => {},
-    URL: {createObjectURL: value => {blob = value; return 'blob:test';}, revokeObjectURL() {}},
-    document: {createElement: () => ({click: () => {downloaded = true;}})},
-    api: {get: async (_, {params}) => {
-      offsets.push(params.offset);
-      assert.ok(pages.length, 'export scanned the unprocessed tail');
-      return pages.shift();
-    }}
-  };
-  vm.createContext(ctx); vm.runInContext(code, ctx); await ctx.exportResults();
-  assert.deepEqual(errors, []); assert.ok(downloaded); assert.equal(ctx.exporting.value, false);
-  return {offsets, csv: await blob.text()};
+async function exportPages(pages,task={id:'large-task',state:'canceled'},options) {
+  const offsets = [];
+  const result = await readExport({ get: async (_, {params}) => {
+    offsets.push(params.offset);
+    assert.ok(pages.length, 'past the cursor');
+    return pages.shift();
+  }}, task, options);
+  return {offsets, csv: await new Blob(result.chunks).text(), filename: result.filename};
 }
 const page = (count, completed, next, state = 'canceled', data = 'Domain,Message\n') => ({
   data, headers: {'x-result-count': String(count), 'x-task-completed': String(completed),
@@ -30,12 +17,12 @@ const page = (count, completed, next, state = 'canceled', data = 'Domain,Message
 });
 
 test('partial export ends after existing results, including multiline CSV fields', async () => {
-  const result = await exportPages([page(853, 853, 1000, 'canceled', 'Domain,Message\na.com,"line one\nline two"\n')]);
+  const result = await exportPages([page(853, 853, -1, 'canceled', 'Domain,Message\na.com,"line one\nline two"\n')]);
   assert.deepEqual(result.offsets, [0]); assert.match(result.csv, /line one\nline two/);
 });
 
 test('sparse out-of-order results are not skipped on an empty page', async () => {
-  const result = await exportPages([page(1, 2, 1000), page(0, 2, 2000), page(1, 2, 3000)]);
+  const result = await exportPages([page(1, 2, 1000), page(0, 2, 2000), page(1, 2, -1)]);
   assert.deepEqual(result.offsets, [0, 1000, 2000]);
 });
 
@@ -50,4 +37,23 @@ test('older servers without count headers retain cursor pagination', async () =>
     {data: 'Domain\nb.com\n', headers: {'x-next-offset': '-1'}}
   ]);
   assert.deepEqual(result.offsets, [0, 1000]); assert.equal(result.csv, 'Domain\na.com\nb.com\n');
+});
+
+test('completed exports verify coverage, filtering and cursors', async () => {
+  const full = {state:'completed',id:'parent',total:2};
+  const verified = (n=1) => {
+    const p = page(n,2,-1,'completed');
+    Object.assign(p.headers,{'x-task-total':'2','x-export-verified':'page','x-export-consistency':'complete'});
+    return p;
+  };
+  await assert.rejects(exportPages([verified()],full),/应导出/);
+  await assert.rejects(exportPages([verified()],full,{status:'not_found'}),/筛选条件/);
+  await assert.rejects(exportPages([verified(2)],full,{includeRegistrar:true}),/注册商列/);
+  const filtered=verified();
+  Object.assign(filtered.headers,{'x-result-statuses':'not_found','x-matched-total':'1'});
+  assert.equal((await exportPages([filtered],full,{status:'not_found'})).filename,'powerwhois-parent-not_found.csv');
+  await assert.rejects(exportPages([page(0,1,0)]),/分页/);
+  const merged=verified(2);
+  Object.assign(merged.headers,{'x-parent-task-id':'parent','x-retry-task-id':'child','x-next-child-offset':'1','x-retry-total':'1','x-remaining-errors':'0','x-replaced-count':'1'});
+  assert.match((await exportPages([merged],{...full,id:'child',parentTaskId:'parent',total:1},{merge:true})).filename,/merged/);
 });

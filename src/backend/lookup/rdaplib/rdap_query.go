@@ -87,9 +87,6 @@ func RDAPQueryContext(ctx context.Context, domain, tld string, useProxy bool) (l
 		return info, err
 	}
 	defer release()
-	// Apply per-attempt RDAP timeout only after acquiring a concurrency slot.
-	attemptCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RdapTimeout)*time.Second)
-	defer cancel()
 	tr := directRDAPTransport
 	if useProxy {
 		proxyTr := directRDAPTransport.Clone()
@@ -98,7 +95,7 @@ func RDAPQueryContext(ctx context.Context, domain, tld string, useProxy bool) (l
 		defer proxyTr.CloseIdleConnections()
 		tr = proxyTr
 	}
-	client := &http.Client{Transport: network.Transport{Base: tr, Protocol: "rdap"}, Timeout: time.Duration(cfg.RdapTimeout) * time.Second,
+	client := &http.Client{Transport: network.NewTransport(tr, "rdap", time.Duration(cfg.RdapTimeout)*time.Second),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 || req.URL.Scheme != "https" {
 				return fmt.Errorf("unsafe RDAP redirect")
@@ -106,12 +103,8 @@ func RDAPQueryContext(ctx context.Context, domain, tld string, useProxy bool) (l
 			return nil
 		}}
 	rc := &rdap.Client{HTTP: client, Bootstrap: &bootstrap.Client{HTTP: client, Cache: sharedBootstrapCache}}
-	resp, err := rc.Do((&rdap.Request{Type: rdap.DomainRequest, Query: domain, Timeout: time.Duration(cfg.RdapTimeout) * time.Second}).WithContext(attemptCtx))
-	parsed, err := parseResponse(domain, info, resp, err)
-	if attemptCtx.Err() != nil && !errors.Is(err, lookuperror.ErrorConnectToProxy) && !errors.Is(err, lookuperror.ErrorWhoisNotFound) {
-		return parsed, attemptCtx.Err()
-	}
-	return parsed, err
+	resp, err := rc.Do((&rdap.Request{Type: rdap.DomainRequest, Query: domain}).WithContext(ctx))
+	return parseResponse(domain, info, resp, err)
 }
 
 func registryNotFound(h *rdap.HTTPResponse, domain string) bool {
@@ -156,6 +149,9 @@ func parseResponse(domain string, info lookupinfo.DomainInfo, resp *rdap.Respons
 		info.Source = h.URL
 		info.RawResponse = string(h.Body)
 		lastHTTPErr = h.Error
+		if errors.Is(h.Error, context.DeadlineExceeded) || errors.Is(h.Error, context.Canceled) {
+			return info, h.Error
+		}
 		if h.Response != nil {
 			if req := h.Response.Request; req != nil && req.URL != nil {
 				info.Source = req.URL.String()

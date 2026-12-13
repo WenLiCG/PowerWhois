@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -57,7 +59,28 @@ func (c *Client) Do(ctx context.Context, method, path string, body interface{}, 
 	return data, err
 }
 
+func ResultStatuses(raw string) string {
+	var out []string
+	for _, status := range strings.Split(raw, ",") {
+		status = strings.TrimSpace(status)
+		if !slices.Contains(out, status) {
+			out = append(out, status)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
 func (c *Client) DoWithHeaders(ctx context.Context, method, path string, body interface{}, key string) ([]byte, http.Header, error) {
+	retry := method == "POST" && strings.HasSuffix(path, "/retry")
+	if retry && key != "" {
+		_, h, err := c.DoWithHeaders(ctx, http.MethodGet, strings.TrimSuffix(path, "/retry"), nil, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		if !slices.Contains(strings.Split(h.Get("X-Task-Features"), ","), "retry-idempotency") {
+			return nil, nil, fmt.Errorf("upgrade the server before retrying with an idempotency key; no retry submitted")
+		}
+	}
 	var data []byte
 	var err error
 	if body != nil {
@@ -77,7 +100,16 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, path string, body in
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("API connection failed; for task creation retry using the same idempotency key")
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if retry && key == "" {
+			return nil, nil, fmt.Errorf("retry may have created a task; check task history by parent ID before resubmitting")
+		}
+		if key != "" {
+			return nil, nil, fmt.Errorf("API connection failed; reuse the same idempotency key for this submission")
+		}
+		return nil, nil, fmt.Errorf("API connection failed")
 	}
 	defer resp.Body.Close()
 	result, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024+1))
@@ -92,7 +124,25 @@ func (c *Client) DoWithHeaders(ctx context.Context, method, path string, body in
 			} `json:"error"`
 		}
 		json.Unmarshal(result, &payload)
-		return nil, nil, &Error{Status: resp.StatusCode, Code: payload.Error.Code, Message: payload.Error.Message}
+		return nil, resp.Header, &Error{Status: resp.StatusCode, Code: payload.Error.Code, Message: payload.Error.Message}
+	}
+	if q := req.URL.Query(); q.Has("status") {
+		// An older server can silently ignore a filter. Check the echo before returning any data.
+		want := q.Get("status")
+		if q.Get("format") == "csv" {
+			n, err := strconv.Atoi(resp.Header.Get("X-Matched-Total"))
+			if want == "" || resp.Header.Get("X-Result-Statuses") != want || err != nil || n < 0 {
+				return nil, nil, fmt.Errorf("server did not confirm the requested CSV status filter")
+			}
+		} else {
+			var page struct {
+				Statuses     []string
+				MatchedTotal *int
+			}
+			if want == "" || json.Unmarshal(result, &page) != nil || strings.Join(page.Statuses, ",") != want || page.MatchedTotal == nil || *page.MatchedTotal < 0 {
+				return nil, nil, fmt.Errorf("server did not confirm the requested status filter")
+			}
+		}
 	}
 	return result, resp.Header, nil
 }

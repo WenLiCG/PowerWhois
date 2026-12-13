@@ -21,6 +21,10 @@ test('empty server configuration stays usable by every selector', () => {
     assert.equal(store.proxyConfigured, true);
     store.clearSetting();
     assert.equal(store.proxyConfigured, false);
+    assert.equal(store.loaded, false);
+    store.updateSetting({bulkCheckConcurrencyLimit:8,whoisApis:[{apiName:"old",templateInvalid:true}]});
+    assert.equal(store.bulkCheckConcurrencyLimit, 8);
+    assert.deepEqual(store.whoisApis, []);
 });
 
 test('saving settings sends only an explicitly selected new password and asks for login after success', async () => {
@@ -31,7 +35,7 @@ test('saving settings sends only an explicitly selected new password and asks fo
     const events = [];
     let fail = false;
     const context = {
-        settings, savedUsername: 'tester', savedProxyHost: '', submitting: {value: false}, loadingSettings: {value: false},
+        settings, applySettings: (data) => {settings.value = {...data, secretActions:{authPassword:'keep'},authPassword:''}}, conflict:{value:false}, savedUsername: 'tester', savedProxyHost: '', submitting: {value: false}, loadingSettings: {value: false},
         ccTldOptions: {value: []}, selectedCcTlds: {value: []}, is: {number: Number.isFinite},
         confirmProxyPasswordReuse: async () => true, settingStore: {updateSetting() {}}, $q: {notify() {}},
         emit: (event) => events.push(event),

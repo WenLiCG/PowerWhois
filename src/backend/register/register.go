@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -94,6 +95,11 @@ func RegisterForSession(ctx context.Context, domain string, registerType string,
 		return registerInfo, fmt.Errorf("%w: %s", ErrorInvalidRegisterType, registerType)
 	}
 
+	if !strings.Contains(apiInfo.ApiUrl, "{domain}") {
+		registerInfo.RegisterStatus = constant.RegisterStatusFailed
+		registerInfo.RawResponse = "接口地址缺少 {domain}，注册未提交"
+		return registerInfo, fmt.Errorf("registration API %q URL must contain {domain}", registerType)
+	}
 	apiUrl := strutil.TemplateReplace(apiInfo.ApiUrl, map[string]string{
 		"domain": domain,
 	})

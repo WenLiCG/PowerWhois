@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"github.com/gofiber/fiber/v2"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +58,12 @@ func decode(c *fiber.Ctx, v interface{}) error {
 	return nil
 }
 func taskError(c *fiber.Ctx, err error) error {
+	if errors.Is(err, jobs.ErrInconsistent) {
+		return apiError(c, 409, "task_inconsistent", err.Error())
+	}
+	if errors.Is(err, jobs.ErrControlUnconfirmed) {
+		return apiError(c, 503, "control_unconfirmed", err.Error())
+	}
 	if errors.Is(err, jobs.ErrResultTooLarge) {
 		return apiError(c, 413, "result_too_large", err.Error())
 	}
@@ -81,14 +89,41 @@ func pageParams(c *fiber.Ctx) (int, int, error) {
 	}
 	return offset, limit, nil
 }
+
+const taskFeatures = "retry-idempotency,status-filter,merge-csv,evidence,verified-export,registrar-csv"
+
+func resultStatuses(c *fiber.Ctx) ([]string, error) {
+	var statuses []string
+	for _, value := range c.Context().QueryArgs().PeekMulti("status") {
+		for _, part := range strings.Split(string(value), ",") {
+			status := strings.TrimSpace(part)
+			if !jobs.ValidStatus(status) {
+				return nil, errors.New("invalid result status")
+			}
+			if !slices.Contains(statuses, status) {
+				statuses = append(statuses, status)
+			}
+		}
+	}
+	return statuses, nil
+}
+
 func V1Routes(router fiber.Router) {
 	router.Get("/openapi.json", func(c *fiber.Ctx) error { return c.Type("json").Send(openAPISpec) })
 	v := router.Group("/v1", QueryAuth)
 	v.Post("/query", func(c *fiber.Ctx) error {
-		var r jobs.Request
-		if err := decode(c, &r); err != nil {
+		var query struct {
+			jobs.Request
+			Name     json.RawMessage `json:"name"`
+			Evidence json.RawMessage `json:"evidence"`
+		}
+		if err := decode(c, &query); err != nil {
 			return apiError(c, 400, "invalid_request", err.Error())
 		}
+		if query.Evidence != nil || query.Name != nil {
+			return apiError(c, 400, "invalid_request", "name and evidence are for persistent tasks only")
+		}
+		r := query.Request
 		if len(r.Domains) > 100 {
 			return apiError(c, 400, "invalid_request", "use tasks for more than 100 domains")
 		}
@@ -168,21 +203,19 @@ func V1Routes(router fiber.Router) {
 		if err != nil {
 			return apiError(c, 400, "invalid_request", err.Error())
 		}
-		tasks, err := scheduler.Tasks.List(c.UserContext(), offset, limit)
+		tasks, err := scheduler.Tasks.ListPage(c.UserContext(), offset, limit)
 		if err != nil {
 			return taskError(c, err)
 		}
-		next := -1
-		if len(tasks) == limit {
-			next = offset + limit
-		}
-		return c.JSON(fiber.Map{"items": tasks, "offset": offset, "nextOffset": next})
+		c.Set("X-Task-Features", taskFeatures)
+		return c.JSON(tasks)
 	})
 	v.Get("/tasks/:id", func(c *fiber.Ctx) error {
 		t, err := scheduler.Tasks.Get(c.UserContext(), c.Params("id"))
 		if err != nil {
 			return taskError(c, err)
 		}
+		c.Set("X-Task-Features", taskFeatures)
 		return c.JSON(t)
 	})
 	v.Get("/tasks/:id/results", func(c *fiber.Ctx) error {
@@ -190,7 +223,15 @@ func V1Routes(router fiber.Router) {
 		if err != nil {
 			return apiError(c, 400, "invalid_request", err.Error())
 		}
-		p, err := scheduler.Tasks.Results(c.UserContext(), c.Params("id"), offset, limit, c.QueryBool("includeRaw", false))
+		statuses, err := resultStatuses(c)
+		if err != nil {
+			return apiError(c, 400, "invalid_request", err.Error())
+		}
+		t, err := scheduler.Tasks.Get(c.UserContext(), c.Params("id"))
+		if err != nil {
+			return taskError(c, err)
+		}
+		p, err := scheduler.Tasks.ReadPage(c.UserContext(), t, offset, limit, c.QueryBool("includeRaw", false), statuses)
 		if err != nil {
 			return taskError(c, err)
 		}
@@ -201,21 +242,18 @@ func V1Routes(router fiber.Router) {
 		if e != nil || index < 0 {
 			return apiError(c, 400, "invalid_request", "invalid result index")
 		}
-		p, e := scheduler.Tasks.Results(c.UserContext(), c.Params("id"), index, 1)
+		item, e := scheduler.Tasks.Result(c.UserContext(), c.Params("id"), index)
 		if e != nil {
 			return taskError(c, e)
 		}
-		if len(p.Items) == 0 {
-			return apiError(c, 404, "not_found", "result not completed")
-		}
-		return c.JSON(p.Items[0])
+		return c.JSON(item)
 	})
 	v.Post("/tasks/:id/:action", func(c *fiber.Ctx) error {
 		action := c.Params("action")
 		var t jobs.Task
 		var err error
 		if action == "retry" {
-			t, err = scheduler.Tasks.RetryFailed(c.UserContext(), c.Params("id"))
+			t, err = scheduler.Tasks.RetryFailed(c.UserContext(), c.Params("id"), c.Get("Idempotency-Key"))
 		} else if action == "pause" || action == "resume" || action == "cancel" {
 			t, err = scheduler.Tasks.Control(c.UserContext(), c.Params("id"), action)
 		} else {
@@ -240,27 +278,67 @@ func V1Routes(router fiber.Router) {
 		if err != nil {
 			return apiError(c, 400, "invalid_request", err.Error())
 		}
-		p, err := scheduler.Tasks.Results(c.UserContext(), t.ID, offset, limit, format != "csv")
+		statuses, err := resultStatuses(c)
+		if err != nil {
+			return apiError(c, 400, "invalid_request", err.Error())
+		}
+		args := c.Context().QueryArgs()
+		merge := args.Has("retryTaskId")
+		registrar := c.Query("includeRegistrar")
+		if args.Has("includeRegistrar") && (format != "csv" || merge || (registrar != "true" && registrar != "false") || len(args.PeekMulti("includeRegistrar")) != 1) {
+			return apiError(c, 400, "invalid_request", "includeRegistrar must be true or false and requires a non-merged CSV export")
+		}
+		if merge && (format != "csv" || len(statuses) > 0 || c.Query("retryTaskId") == "") || !merge && args.Has("childOffset") {
+			return apiError(c, 400, "invalid_request", "retryTaskId requires unfiltered CSV")
+		}
+		p, err := scheduler.Tasks.ReadPage(c.UserContext(), t, offset, limit, format != "csv", statuses)
 		if err != nil {
 			return taskError(c, err)
 		}
+		filename := "powerwhois-" + t.ID + "." + format
+		var data []byte
+		if merge {
+			childOffset, e := strconv.Atoi(c.Query("childOffset", "0"))
+			if e != nil || childOffset < 0 || offset >= t.Total || childOffset > offset || (offset > 0 && !args.Has("childOffset")) {
+				return apiError(c, 400, "invalid_request", "invalid parent or child offset")
+			}
+			child, e := scheduler.Tasks.Get(c.UserContext(), c.Query("retryTaskId"))
+			if e != nil {
+				return taskError(c, e)
+			}
+			data, err = mergedCSV(c, t, child, &p, childOffset)
+			if errors.Is(err, jobs.ErrConflict) {
+				return apiError(c, 409, "retry_mismatch", "select a completed direct retry matching every failed, unknown and timed out input in order")
+			}
+			filename = "powerwhois-" + t.ID[:min(8, len(t.ID))] + "-" + child.ID[:min(8, len(child.ID))] + "-merged.csv"
+		} else if format == "csv" {
+			data, err = utils.ConvertQueryResultToCSV(p.Items, registrar == "true")
+			if err == nil && registrar == "true" {
+				c.Set("X-Include-Registrar", "true")
+			}
+		}
+		if err != nil {
+			return taskError(c, err)
+		}
+		if p.MatchedTotal != nil {
+			c.Set("X-Result-Statuses", strings.Join(statuses, ","))
+			c.Set("X-Matched-Total", strconv.Itoa(*p.MatchedTotal))
+		}
+		c.Set("X-Task-Total", strconv.Itoa(t.Total))
 		c.Set("X-Task-State", t.State)
 		c.Set("X-Export-Consistency", "partial")
 		if t.State == "completed" {
 			c.Set("X-Export-Consistency", "complete")
+			c.Set("X-Export-Verified", "page")
 		}
 		c.Set("X-Next-Offset", strconv.Itoa(p.NextOffset))
 		c.Set("X-Result-Count", strconv.Itoa(len(p.Items)))
 		c.Set("X-Task-Completed", strconv.Itoa(t.Completed))
-		c.Set("Content-Disposition", `attachment; filename="powerwhois-`+t.ID+`.`+format+`"`)
+		c.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 		if format == "json" {
 			return c.JSON(p)
 		}
-		csv, err := utils.ConvertQueryResultToCSV(p.Items)
-		if err != nil {
-			return apiError(c, 500, "export_failed", "could not encode CSV")
-		}
-		return c.Type("csv").Send(csv)
+		return c.Type("csv").Send(data)
 	})
 	router.Post("/admin/tasks/:id/select", LoginRequired(), func(c *fiber.Ctx) error {
 		if err := scheduler.SelectTask(c.Params("id")); err != nil {
@@ -268,4 +346,95 @@ func V1Routes(router fiber.Router) {
 		}
 		return c.SendStatus(204)
 	})
+}
+
+// Each page is a merge of two ordered streams. A short child page leaves the
+// first unconsumed parent slot (and its child) for the next pair of cursors.
+func mergedCSV(c *fiber.Ctx, parent, child jobs.Task, p *jobs.Page, childOffset int) ([]byte, error) {
+	expected := parent.Counts["unknown"] + parent.Counts["error"] + parent.Counts["timeout"]
+	if parent.State != "completed" || child.State != "completed" || child.ParentTaskID != parent.ID || child.Mode != parent.Mode || child.Total != expected || childOffset > child.Total || child.Total-childOffset > parent.Total-p.Offset {
+		return nil, jobs.ErrConflict
+	}
+	needed := 0
+	for _, r := range p.Items {
+		if jobs.Retryable(r.Status) {
+			needed++
+		}
+	}
+	if childOffset+needed > child.Total {
+		return nil, jobs.ErrConflict
+	}
+	var retry jobs.Page
+	if needed == 0 {
+		if err := scheduler.Tasks.VerifyCompleted(c.UserContext(), child); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		retry, err = scheduler.Tasks.ReadPage(c.UserContext(), child, childOffset, needed, false, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	seen := make(map[string]bool, needed)
+	original := make([]string, len(p.Items))
+	used, remaining := 0, 0
+	for i, r := range p.Items {
+		original[i] = r.Status
+		if !jobs.Retryable(r.Status) {
+			continue
+		}
+		if used == len(retry.Items) {
+			p.NextOffset = r.Order
+			p.Items = p.Items[:i]
+			break
+		}
+		replacement := retry.Items[used]
+		if replacement.Domain != r.Domain || seen[r.Domain] {
+			return nil, jobs.ErrConflict
+		}
+		seen[r.Domain] = true
+		replacement.Order = r.Order
+		p.Items[i] = replacement
+		used++
+		if jobs.Retryable(replacement.Status) {
+			remaining++
+		}
+	}
+	if p.NextOffset < 0 && childOffset+used != child.Total {
+		return nil, jobs.ErrConflict
+	}
+
+	// Reuse the canonical header, quoting and spreadsheet-safe field encoding.
+	raw, err := utils.ConvertQueryResultToCSV(p.Items)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+	if err != nil || len(rows) != len(p.Items)+1 {
+		return nil, jobs.ErrInconsistent
+	}
+	date := slices.Index(rows[0], "Queried At")
+	if date < 0 {
+		return nil, jobs.ErrInconsistent
+	}
+	rows[0] = append(rows[0], "Original Status", "Source Task ID", "Retried At")
+	for i, row := range rows[1:] {
+		source, retried := parent.ID, ""
+		if jobs.Retryable(original[i]) {
+			source, retried = child.ID, row[date]
+		}
+		rows[i+1] = append(row, original[i], source, retried)
+	}
+	var out bytes.Buffer
+	if err = csv.NewWriter(&out).WriteAll(rows); err != nil {
+		return nil, err
+	}
+	c.Set("X-Parent-Task-Id", parent.ID)
+	c.Set("X-Retry-Task-Id", child.ID)
+	c.Set("X-Retry-Total", strconv.Itoa(child.Total))
+	c.Set("X-Next-Child-Offset", strconv.Itoa(childOffset+used))
+	c.Set("X-Replaced-Count", strconv.Itoa(used))
+	c.Set("X-Remaining-Errors", strconv.Itoa(remaining))
+	return out.Bytes(), nil
 }

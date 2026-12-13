@@ -2,6 +2,7 @@
     <div class="suffix-editor">
         <div class="input-tools">
             <q-btn flat dense no-caps label="全选" aria-label="全选后缀" :disable="disable" @click="selectedTlds = [...tldOptions]" />
+            <q-btn flat dense no-caps label="恢复默认" :disable="disable" @click="$emit('restore')" />
             <q-btn flat dense no-caps label="清空" aria-label="清空后缀" :disable="disable" @click="selectedTlds = []" />
         </div>
         <div class="choice-options">
@@ -14,7 +15,7 @@
 </template>
 
 <script setup>
-import { ref, watch } from "vue";
+import { ref, computed } from "vue";
 import { useQuasar } from "quasar";
 import { useSettingStore } from "src/stores/settingStore";
 
@@ -34,7 +35,11 @@ const selectedTlds = defineModel("selectedTlds");
 const $q = useQuasar();
 const settingStore = useSettingStore();
 
-const tldOptions = ref([]);
+defineEmits(["restore"]);
+const added = defineModel("added", { required: true });
+const tldOptions = computed(() => [...new Set([
+    ...settingStore.typoDefaultCcTlds.map((item) => item.tld), ...added.value, ...selectedTlds.value
+])]);
 const inputTld = ref("");
 
 function addTld() {
@@ -47,18 +52,18 @@ function addTld() {
                 }
                 inputTld.value = "";
                 $q.notify({
-                    position: "top",
+                    position: "bottom",
                     type: "info",
                     message: `后缀 .${newTld} 已勾选`
                 });
             } else {
-                tldOptions.value = [...tldOptions.value, newTld];
+                added.value = [...added.value, newTld];
                 selectedTlds.value = [...selectedTlds.value, newTld];
                 inputTld.value = "";
             }
         } else {
             $q.notify({
-                position: "top",
+                position: "bottom",
                 type: "warning",
                 message: "输入的后缀无效"
             });
@@ -66,18 +71,4 @@ function addTld() {
     }
 }
 
-watch(
-    () => settingStore.typoDefaultCcTlds,
-    () => {
-        selectedTlds.value = [];
-        tldOptions.value = [];
-        settingStore.typoDefaultCcTlds.forEach((tld) => {
-            if (tld.isSelected) {
-                selectedTlds.value.push(tld.tld);
-            }
-            tldOptions.value.push(tld.tld);
-        });
-    },
-    { immediate: true }
-);
 </script>

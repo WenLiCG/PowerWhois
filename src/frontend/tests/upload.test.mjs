@@ -8,7 +8,7 @@ const source=fs.readFileSync(new URL('../src/components/BulkCheck.vue',import.me
 const code=source.slice(source.indexOf('async function createTask()'),source.indexOf('async function control('));
 function fixture(text) {
   const calls=[];
-  const ctx={file:{value:{size:Buffer.byteLength(text),text:async()=>text}},creating:{value:false},error:{value:''},mode:{value:'dnsQuery'},concurrency:{value:15},timeout:{value:30},retries:{value:0},selectedID:{value:'prior-task'},submissionBody:null,submissionKey:null,crypto,loadSelected:async()=>{},showError:e=>{ctx.error.value=e.response.data.error.message},api:{post:async(path,body,options)=>{calls.push({path,body,options});return {data:{id:'created'}}}}};
+  const ctx={taskName:{value:""},evidence:{value:"all"},createOpen:{value:false},historyOffset:{value:0},file:{value:{size:Buffer.byteLength(text),text:async()=>text}},creating:{value:false},error:{value:''},mode:{value:'dnsQuery'},concurrency:{value:15},timeout:{value:30},retries:{value:0},selectedID:{value:'prior-task'},submissionBody:null,submissionKey:null,crypto,loadSelected:async()=>{},showError:e=>{ctx.error.value=e.response.data.error.message},api:{post:async(path,body,options)=>{calls.push({path,body,options});return {data:{id:'created'}}}}};
   vm.createContext(ctx);vm.runInContext(code,ctx);return {ctx,calls};
 }
 test('upload retains first row, trims BOM/whitespace and preserves an explicit concurrency',async()=>{

@@ -4,6 +4,7 @@ import "regexp"
 
 // WhoisInfoMatcher is a struct containing regular expressions that match WHOIS data.
 type WhoisInfoMatcher struct {
+	ReDomainName                  *regexp.Regexp
 	ReRegistrar                   *regexp.Regexp // ReRegistrar matches the registrar name.
 	ReDomainStatus                *regexp.Regexp // ReDomainStatus matches the domain status.
 	ReCreationDate                *regexp.Regexp // ReCreationDate matches the creation date.
@@ -18,6 +19,7 @@ type WhoisInfoMatcher struct {
 // 使用正则表达式匹配 WHOIS 数据中的相关信息
 var WhoisMatchers = map[string]WhoisInfoMatcher{
 	"cn": {
+		ReDomainName:   regexp.MustCompile(`(?im)^Domain Name:[ \t]*([^\n]*)$`),
 		ReRegistrar:    regexp.MustCompile(`Sponsoring Registrar: (.*)`),
 		ReDomainStatus: regexp.MustCompile(`Domain Status: (.*)`),
 		ReCreationDate: regexp.MustCompile(`Registration Time: (.*)`),
@@ -26,6 +28,7 @@ var WhoisMatchers = map[string]WhoisInfoMatcher{
 		ReFree:         regexp.MustCompile(`^No matching record`),
 	},
 	"xn--fiqs8s": {
+		ReDomainName:   regexp.MustCompile(`(?im)^Domain Name:[ \t]*([^\n]*)$`),
 		ReRegistrar:    regexp.MustCompile(`Sponsoring Registrar: (.*)`),
 		ReDomainStatus: regexp.MustCompile(`Domain Status: (.*)`),
 		ReCreationDate: regexp.MustCompile(`Registration Time: (.*)`),
@@ -34,6 +37,7 @@ var WhoisMatchers = map[string]WhoisInfoMatcher{
 		ReFree:         regexp.MustCompile(`^No matching record`),
 	},
 	"xn--fiqz9s": {
+		ReDomainName:   regexp.MustCompile(`(?im)^Domain Name:[ \t]*([^\n]*)$`),
 		ReRegistrar:    regexp.MustCompile(`Sponsoring Registrar: (.*)`),
 		ReDomainStatus: regexp.MustCompile(`Domain Status: (.*)`),
 		ReCreationDate: regexp.MustCompile(`Registration Time: (.*)`),

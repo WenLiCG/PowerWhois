@@ -13,7 +13,6 @@
 </template>
 
 <script setup>
-import { onMounted } from "vue";
 import { typoTypes } from "src/utils/globalDefinition";
 
 defineOptions({
@@ -28,16 +27,11 @@ defineProps({
 });
 
 const typoTypeSelected = defineModel("typoTypeSelected", {
-    default: () => ["www", "skipLetter", "wrongHorizontalKey"]
+    required: true
 });
 
 function selectAll() {
     typoTypeSelected.value = Object.keys(typoTypes);
 }
 
-onMounted(() => {
-    if (typoTypeSelected.value.length === 0) {
-        typoTypeSelected.value = ["www", "skipLetter", "wrongHorizontalKey"];
-    }
-});
 </script>

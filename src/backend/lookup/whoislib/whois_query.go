@@ -107,6 +107,9 @@ func WhoisQueryContext(ctx context.Context, domain string, tld string, useProxy 
 	var buf bytes.Buffer
 	_, err = io.Copy(&buf, io.LimitReader(conn, 2*1024*1024+1))
 	if err != nil {
+		if attemptCtx.Err() != nil {
+			return domainInfo, attemptCtx.Err()
+		}
 		log.Warnf("Failed to read WHOIS response: %s", err)
 		return domainInfo, whoisTransportError(err)
 	}

@@ -130,3 +130,25 @@ func TestLiveRegistryMatcherUpdates(t *testing.T) {
 		t.Fatalf(".nz restricted failed: %v", err)
 	}
 }
+
+func TestCNNICResponseSubjectMatchesExactly(t *testing.T) {
+	for _, tc := range []struct {
+		name, domain string
+		match        bool
+	}{
+		{"wrong.cn", "expected.cn", false},
+		{"www.expected.cn", "expected.cn", false},
+		{"expected.cn..", "expected.cn", false},
+		{"EXPECTED.CN.", "expected.cn", true},
+		{"例子.cn", "xn--fsqu00a.cn", true},
+	} {
+		body := "Domain Name: " + tc.name + "\r\nDomain Status: ok\r\n"
+		info, err := ParseWhoisResponse(body, tc.domain, WhoisMatchers["cn"])
+		if (err == nil) != tc.match || (!tc.match && !errors.Is(err, lookuperror.ErrorParseWhoisResponse)) || info.RawResponse != body {
+			t.Fatalf("%+v: %+v %v", tc, info, err)
+		}
+	}
+	if _, err := ParseWhoisResponse("Domain Status: ok\n", "example.cn", WhoisMatchers["cn"]); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -3,12 +3,14 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"typonamer/config"
@@ -47,7 +49,7 @@ func TestRetryAfterAndCancellation(t *testing.T) {
 	RetryAfter("rdap", "fixture", "1")
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	if Wait(ctx, "rdap", "fixture") != context.DeadlineExceeded {
+	if err := Wait(ctx, "rdap", "fixture"); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, lookuperror.ErrorQueueTimeout) {
 		t.Fatal("ignored Retry-After or deadline")
 	}
 	until := time.Now().Add(time.Second).UTC().Format(time.RFC1123)
@@ -195,5 +197,157 @@ func TestProxyErrorClassificationAndSanitization(t *testing.T) {
 	_, err = TestSOCKS5Proxy(ctx, config.Config{SocketProxyHost: tcpAddr.IP.String(), SocketProxyPort: tcpAddr.Port})
 	if !errors.Is(err, lookuperror.ErrorConnectToProxy) || !strings.Contains(err.Error(), "HTTP 代理端口") {
 		t.Fatalf("expected HTTP-port mismatch error, got: %v", err)
+	}
+}
+
+func TestOrderedRateTurnsNoCanceledReservations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host = "ordered.invalid"
+		// A fresh key for each run, including -count and -shuffle.
+		mu.Lock()
+		delete(last, "rdap:"+host)
+		delete(next, "rdap:"+host)
+		mu.Unlock()
+		start := time.Now()
+		if err := Wait(t.Context(), "rdap", host); err != nil {
+			t.Fatal(err)
+		}
+		type grant struct {
+			id int
+			at time.Duration
+		}
+		grants := make(chan grant, 8)
+		var cancels []context.CancelFunc
+		for i := range 8 {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancels = append(cancels, cancel)
+			go func() {
+				err := Wait(ctx, "rdap", host)
+				if err == nil {
+					grants <- grant{i, time.Since(start)}
+				} else if !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+			}()
+			synctest.Wait()
+		}
+		cancels[0]()
+		cancels[7]()
+		synctest.Wait()
+		if err := Wait(t.Context(), "rdap", "other.invalid"); err != nil {
+			t.Fatal(err)
+		}
+		RetryAfter("rdap", host, "1")
+		time.Sleep(500 * time.Millisecond)
+		RetryAfter("rdap", host, "1")
+		time.Sleep(2400 * time.Millisecond)
+		synctest.Wait()
+		if len(grants) != 6 {
+			t.Fatalf("wrong grant count %d", len(grants))
+		}
+		for i := range 6 {
+			got := <-grants
+			if got.id != i+1 || got.at != 1500*time.Millisecond+time.Duration(i)*250*time.Millisecond {
+				t.Fatalf("wrong turn %d: %+v", i, got)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if waiting["rdap:"+host] != nil {
+			t.Fatal("leaked rate waiter")
+		}
+		delete(last, "rdap:other.invalid")
+	})
+}
+
+func TestSlotFIFOReservesAdministratorCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pub := WithPublic(t.Context())
+		var held []func()
+		for range 3 {
+			release, err := Acquire(pub, "rdap")
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, release)
+		}
+		arrivals := make(chan int, 5)
+		for i := range 5 {
+			ctx := pub
+			if i == 4 {
+				ctx = t.Context()
+			}
+			go func() {
+				release, err := Acquire(ctx, "rdap")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				arrivals <- i
+				release()
+			}()
+			synctest.Wait()
+		}
+		if got := <-arrivals; got != 4 {
+			t.Fatalf("admin blocked: %d", got)
+		}
+		held[0]()
+		for i := range 4 {
+			if got := <-arrivals; got != i {
+				t.Fatalf("slot %d went to %d", i, got)
+			}
+		}
+		held[1]()
+		held[2]()
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if waiting["slots:rdap"] != nil || active["rdap"].total != 0 {
+			t.Fatal("leaked slot or waiter")
+		}
+	})
+}
+
+func TestRateTurnsForSingleWHOISHost(t *testing.T) {
+	// Exercise both concurrency and rate admission, without real network time.
+	for _, parallel := range []int{15, 50} {
+		t.Run(fmt.Sprint(parallel), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				host := fmt.Sprintf("whois-%d.invalid", parallel)
+				mu.Lock()
+				delete(last, "whois:"+host)
+				mu.Unlock()
+				work := make(chan int, 240)
+				for i := range 240 {
+					work <- i
+				}
+				close(work)
+				done := make(chan int, 240)
+				start := time.Now()
+				for range parallel {
+					go func() {
+						for n := range work {
+							ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+							release, err := Acquire(ctx, "whois")
+							if err == nil {
+								err = Wait(ctx, "whois", host)
+								release()
+							}
+							cancel()
+							if err != nil {
+								t.Error(err)
+							}
+							done <- n
+						}
+					}()
+				}
+				for range 240 {
+					<-done
+				}
+				if elapsed := time.Since(start); elapsed != 239*time.Second/2 {
+					t.Fatalf("unexpected duration %v", elapsed)
+				}
+			})
+		})
 	}
 }

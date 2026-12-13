@@ -2,6 +2,8 @@ import { defineStore } from "pinia";
 
 export const useSettingStore = defineStore("setting", {
     state: () => ({
+        loaded: false,
+        bulkCheckConcurrencyLimit: 0,
         webCheckDomainLimit: 100,
         typoDefaultCcTlds: [],
         registerApis: [],
@@ -11,6 +13,8 @@ export const useSettingStore = defineStore("setting", {
 
     actions: {
         setSetting(newSetting) {
+            this.loaded = true;
+            this.bulkCheckConcurrencyLimit = Number(newSetting.bulkCheckConcurrencyLimit) || 0;
             this.webCheckDomainLimit = newSetting.webCheckDomainLimit || 100;
             for (const key of ["typoDefaultCcTlds", "registerApis", "whoisApis"]) {
                 this[key] = Array.isArray(newSetting[key]) ? newSetting[key] : [];
@@ -24,12 +28,14 @@ export const useSettingStore = defineStore("setting", {
         updateSetting(newSetting) {
             this.setSetting({
                 ...newSetting,
-                registerApis: (newSetting.registerApis || []).map((api) => api.apiName),
-                whoisApis: (newSetting.whoisApis || []).map((api) => api.apiName),
+                registerApis: (newSetting.registerApis || []).filter((api) => !api.templateInvalid).map((api) => api.apiName),
+                whoisApis: (newSetting.whoisApis || []).filter((api) => !api.templateInvalid).map((api) => api.apiName),
                 proxyConfigured: Boolean(String(newSetting.socketProxyHost || "").trim() && Number(newSetting.socketProxyPort) > 0)
             });
         },
         clearSetting() {
+            this.loaded = false;
+            this.bulkCheckConcurrencyLimit = 0;
             this.webCheckDomainLimit = 100;
             this.typoDefaultCcTlds = [];
             this.registerApis = [];

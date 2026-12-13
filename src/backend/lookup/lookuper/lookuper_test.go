@@ -3,10 +3,20 @@ package lookuper
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+	"typonamer/config"
 	"typonamer/constant"
 	"typonamer/lookup/lookuperror"
 	"typonamer/lookup/lookupinfo"
+	"typonamer/lookup/network"
 )
 
 func TestStatusEvidence(t *testing.T) {
@@ -82,6 +92,109 @@ func TestUnconfiguredProxyReturnsLocalEvidence(t *testing.T) {
 		r := Query(context.Background(), domain, constant.WhoisQueryWithProxy, 1, 0)
 		if r.Source != "local-validation" || r.Status != "error" || r.QueryError != lookuperror.ErrorProxyNotConfigured.Error() {
 			t.Fatalf("unexpected proxy result for %s: %+v", domain, r)
+		}
+	}
+}
+
+func TestVerifiedRDAPRoutes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, mode := range []string{constant.WhoisQuery, constant.MixedQuery} {
+		for domain, want := range map[string]string{"nic.as": "rdap", "www.google.ly": "rdap", "example.cat": "whois", "example.nl": "rdap"} {
+			info, err := lookup(ctx, domain, mode)
+			if info.LookupType != want || !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s %s: %s %v", domain, mode, info.LookupType, err)
+			}
+		}
+	}
+}
+
+func TestCustomTimeoutStagesAndRetries(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		switch r.URL.Query().Get("domain") {
+		case "slow.com":
+			w.WriteHeader(200)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		case "bad.com":
+			w.WriteHeader(400)
+			return
+		case "busy.com", "limited.com":
+			if n == 1 {
+				w.Header().Set("Retry-After", "1")
+				if r.URL.Query().Get("domain") == "busy.com" {
+					w.WriteHeader(503)
+				} else {
+					w.WriteHeader(429)
+				}
+				fmt.Fprint(w, "busy")
+				return
+			}
+		}
+		fmt.Fprint(w, "TAKEN")
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("POWERWHOIS_ADMIN_USER", "fixture")
+	t.Setenv("POWERWHOIS_ADMIN_PASSWORD", "fixture")
+	t.Setenv("POWERWHOIS_JWT_SECRET", strings.Repeat("x", 32))
+	load := func(apis string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("whoisTimeout: 1\nwhoisApis: "+apis+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.Load(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { load("[]") })
+	load(fmt.Sprintf("[{apiName: fixture, apiUrl: '%s/?domain={domain}&key=private', freeText: [FREE], takenText: [TAKEN], concurrencyLimit: 15}, {apiName: invalid, apiUrl: '%s/?domain=fixed.com', freeText: [FREE], takenText: [TAKEN], concurrencyLimit: 1}]", srv.URL, srv.URL))
+	bad := Query(context.Background(), "example.com", "invalid", 3, 0)
+	if calls.Load() != 0 || bad.Status != "error" || !strings.Contains(bad.QueryError, "{domain}") {
+		t.Fatalf("bad template %+v", bad)
+	}
+	for _, tc := range []struct {
+		domain           string
+		timeout, retries int
+		status, code     string
+		want             int32
+	}{
+		{"busy.com", 1, 1, "timeout", "retry_budget_exhausted", 1},
+		{"busy.com", 5, 1, "registered", "", 2},
+		{"limited.com", 5, 1, "registered", "", 2},
+		{"bad.com", 5, 1, "error", "", 1},
+		{"slow.com", 4, 0, "timeout", "upstream_timeout", 1},
+		{"busy.com", 4, 0, "error", "upstream_unavailable", 1},
+		{"limited.com", 3, 0, "error", "rate_limited", 1},
+	} {
+		calls.Store(0)
+		got := Query(context.Background(), tc.domain, "fixture", tc.timeout, tc.retries)
+		if got.Status != tc.status || got.ErrorCode != tc.code || calls.Load() != tc.want || strings.Contains(got.QueryError, "private") || (got.Status != "registered" && got.RawResponse != "") {
+			t.Fatalf("%s calls %d: %+v", tc.domain, calls.Load(), got)
+		}
+	}
+	deadline, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	// Set an explicit cooldown so this assertion is independent of elapsed test time.
+	network.RetryAfter("custom", strings.TrimPrefix(srv.URL, "http://"), "2")
+	calls.Store(0)
+	got := Query(deadline, "query.com", "fixture", 4, 1)
+	if got.Status != "timeout" || got.ErrorCode != "queue_timeout" || calls.Load() != 0 {
+		t.Fatalf("queue %+v calls %d", got, calls.Load())
+	}
+}
+
+func TestRegistrarOnlyFromPositiveResult(t *testing.T) {
+	for _, kind := range []string{constant.LookupTypeWhois, constant.LookupTypeRDAP} {
+		info := lookupinfo.DomainInfo{LookupType: kind, Registrar: "Registrar Co."}
+		if got := Result("example.com", info, nil); got.Registrar != info.Registrar {
+			t.Fatalf("%+v", got)
+		}
+		if got := Result("example.com", info, lookuperror.ErrorParseWhoisResponse); got.Registrar != "" || got.ErrorCode != "parse_failed" {
+			t.Fatalf("%+v", got)
 		}
 	}
 }

@@ -4,11 +4,12 @@
         <div class="lookup-grid">
             <section class="domain-editor typo-editor">
                 <label class="section-label" for="typo-domain">原始域名</label>
-                <q-input id="typo-domain" outlined clearable v-model="domainInput" aria-label="原始主域名" placeholder="example.com"
+                <q-input for="typo-domain" outlined clearable v-model="domainInput" aria-label="原始主域名" placeholder="example.com"
                     autocapitalize="none" autocomplete="off" spellcheck="false" @keyup.enter="typoCheckDomain()" :disable="webStore.busy" />
                 <TypoSelection v-model:typoTypeSelected="typoTypeSelected" :disable="webStore.busy" />
-                <q-expansion-item icon="public" class="suffix-options" :label="`后缀变体（已选 ${typoSelectedCcTLDs.length}）`">
-                    <CcTldSelection v-model:selectedTlds="typoSelectedCcTLDs" :disable="webStore.busy" />
+                <q-expansion-item icon="public" class="suffix-options" :label="waitingDefaults ? '后缀变体（等待默认配置）' : `后缀变体（已选 ${typoSelectedCcTLDs.length}）`">
+                    <CcTldSelection v-model:selectedTlds="typoSelectedCcTLDs" v-model:added="webStore.typoAdded"
+                        @restore="webStore.typoSuffixes = null" :disable="webStore.busy" />
                 </q-expansion-item>
             </section>
             <aside class="query-sidebar">
@@ -17,12 +18,13 @@
             </aside>
         </div>
         <div class="form-action-bar">
-            <span class="action-summary">已选 {{ typoTypeSelected.length }} 种拼写规则、{{ typoSelectedCcTLDs.length }} 个后缀</span>
+            <span v-if="waitingDefaults" class="action-summary" role="status">正在等待默认后缀。也可以展开后缀变体，手动添加或清空。</span>
+            <span v-else class="action-summary">已选 {{ typoTypeSelected.length }} 种拼写规则、{{ typoSelectedCcTLDs.length }} 个后缀</span>
             <div class="form-buttons">
                 <q-btn v-if="pendingCount > 0" outline no-caps color="negative" icon="stop_circle" label="停止" @click="stopQuery"
                     :loading="webStore.pendingQuery === 'stop'" />
                 <q-btn unelevated no-caps color="primary" icon="spellcheck" label="生成并查询" class="primary-action" @click="typoCheckDomain()"
-                    :loading="webStore.pendingQuery === 'typoCheck' || pendingCount > 0" :percentage="handleProgress" :disable="webStore.busy">
+                    :loading="webStore.pendingQuery === 'typoCheck' || pendingCount > 0" :percentage="handleProgress" :disable="webStore.busy || waitingDefaults">
                     <template #loading><q-spinner class="on-left" />{{ webStore.pendingQuery === "typoCheck" ? "正在生成…" : `查询中 ${handleProgress}%` }}</template>
                 </q-btn>
             </div>
@@ -53,15 +55,22 @@ import CheckedResult from "src/components/modules/CheckedResult.vue";
 
 const $q = useQuasar();
 
-const typoTypeSelected = ref([]);
-const typoSelectedCcTLDs = ref([]);
-
 const typoCheckDomains = ref([]);
 
 const tokenStore = useTokenStore();
 const webStore = useWebStore();
 
 const settingStore = useSettingStore();
+const typoTypeSelected = computed({
+    get: () => webStore.typoRules,
+    set: (value) => { webStore.typoRules = value; }
+});
+// Null follows the latest defaults, including late settings. An explicit [] stays empty.
+const waitingDefaults = computed(() => webStore.typoSuffixes === null && !settingStore.loaded);
+const typoSelectedCcTLDs = computed({
+    get: () => webStore.typoSuffixes ?? settingStore.typoDefaultCcTlds.filter((item) => item.isSelected).map((item) => item.tld),
+    set: (value) => { webStore.typoSuffixes = value; }
+});
 
 const domainInput = computed({
     get: () => webStore.typoDomainInput,
@@ -84,11 +93,11 @@ watchEffect(() => {
 });
 
 function typoCheckDomain() {
-    if (webStore.busy) return;
+    if (webStore.busy || waitingDefaults.value) return;
     const target = normalizeDomainInput(domainInput.value);
     if (!target) {
         $q.notify({
-            position: "top",
+            position: "bottom",
             type: "warning",
             message: "请输入原始域名"
         });
@@ -96,7 +105,7 @@ function typoCheckDomain() {
     }
     if (!isPlainDomainInput(target)) {
         $q.notify({
-            position: "top",
+            position: "bottom",
             type: "warning",
             message: "请输入合法的纯域名（如 example.com），不含 http:// 或路径"
         });
@@ -104,7 +113,7 @@ function typoCheckDomain() {
     }
     if (typoTypeSelected.value.length == 0 && typoSelectedCcTLDs.value.length == 0) {
         $q.notify({
-            position: "top",
+            position: "bottom",
             type: "warning",
             message: "请至少选择一种 Typo 类型或后缀变体（ccTLDs）"
         });
@@ -112,7 +121,7 @@ function typoCheckDomain() {
     }
     if (!queryType.value) {
         $q.notify({
-            position: "top",
+            position: "bottom",
             type: "warning",
             message: "请选择查询接口"
         });

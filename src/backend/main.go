@@ -33,12 +33,12 @@ import (
 
 const (
 	appName    = "PowerWhois"
-	appVersion = "2026.11"
 	listenPort = "127.0.0.1:8080"
 )
 
 var (
-	appTuning string = os.Getenv("APP_TUNING")
+	appVersion        = "2026.12"
+	appTuning  string = os.Getenv("APP_TUNING")
 )
 
 func init() {
@@ -108,6 +108,7 @@ func run() error {
 	app.Use(compress.New())
 	app.Use(recover.New())
 	app.Get("/healthz", func(c *fiber.Ctx) error {
+		c.Set("X-PowerWhois-Version", appVersion)
 		if err := r.Ping(c.UserContext()).Err(); err != nil {
 			return fiber.ErrServiceUnavailable
 		}

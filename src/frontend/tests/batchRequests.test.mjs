@@ -7,7 +7,7 @@ test('late result responses cannot replace a newer page', async () => {
   const source=fs.readFileSync(new URL('../src/components/BulkCheck.vue',import.meta.url),'utf8');
   const code=source.slice(source.indexOf('async function loadResults()'),source.indexOf('async function loadSelected()'));
   const pending=[];
-  const context={selectedID:{value:'task-a'},resultOffset:{value:0},results:{value:[]},nextResultOffset:{value:-1},resultRequest:0,loadingResults:{value:false},stopped:false,showError:e=>{throw e},api:{get:()=>new Promise((resolve,reject)=>pending.push({resolve,reject}))}};
+  const context={statusParam:{value:''},refreshError:{value:''},lastResultKey:'',resultKey:()=>'',selectedID:{value:'task-a'},resultOffset:{value:0},results:{value:[]},nextResultOffset:{value:-1},resultRequest:0,loadingResults:{value:false},stopped:false,showError:e=>{throw e},api:{get:()=>new Promise((resolve,reject)=>pending.push({resolve,reject}))}};
   vm.createContext(context); vm.runInContext(code,context);
   const first=context.loadResults();context.resultOffset.value=100;const second=context.loadResults();
   pending[1].resolve({data:{items:['new-page'],nextOffset:200}});await second;
@@ -39,29 +39,41 @@ test('task cancellation stays bound to the task shown at confirmation', async ()
   assert.deepEqual(requests, ['/v1/tasks/task-b/cancel']);
 });
 
-test('registration sends and marks only the confirmed domains and provider', () => {
+test('registration sends only reviewed candidates and rejects stale selections', async () => {
+  const { registrationBlock } = await import('../src/utils/registration.js');
   const source = fs.readFileSync(new URL('../src/components/modules/CheckedResult.vue',import.meta.url),'utf8');
   const code = source.slice(source.indexOf('function registerSelectedDomains()'),source.indexOf('onMounted(()'));
-  const first = {domain:'one.com'}, second = {domain:'two.com'}, sent = [], marked = [];
-  let confirm;
+  const rows = ['Taken','Taken','NotFound','NotFound','NotFound'].map((status,domainID) =>
+    ({domainID,domain:'d'+domainID+'.com',isChecked:true,lookupType:'rdap',status}));
+  const selected = rows.filter(row => !registrationBlock(row,true)), sent = [], marked = [];
   const ctx = {
-    selectedDomains:{value:[first]}, props:{registerType:'fixture-a'}, tokenStore:{token:'admin-session'},
-    settingStore:{registerApis:['fixture-a','fixture-b']},
-    webStore:{busy:false,domains:[first,second],setRegisteringDomains: rows => marked.push(rows.map(r => r.domain).join(','))},
-    isWebsocketConnected:() => true, send: message => {sent.push(JSON.parse(message));return true;},
-    $q:{dialog:() => ({onOk:fn => {confirm = fn;}}),notify:() => {}}
+    selectedDomains:{value:selected}, props:{registerType:'fixture-a',domainResults:rows}, tokenStore:{token:'admin-session'},
+    settingStore:{registerApis:['fixture-a','fixture-b']}, confirmation:{value:null}, blocked:registrationBlock,
+    webStore:{busy:false,setRegisteringDomains: items => marked.push(items.map(r => r.domain).join(','))},
+    isWebsocketConnected:() => true, send: message => {sent.push(JSON.parse(message));return true;}, $q:{notify() {}}
   };
   vm.createContext(ctx); vm.runInContext(code,ctx);
   ctx.registerSelectedDomains();
-  ctx.selectedDomains.value = [second];
   ctx.props.registerType = 'fixture-b';
-  confirm();
-  assert.deepEqual(sent[0].data, {registerType:'fixture-a',confirmed:true,domains:['one.com']});
-  assert.deepEqual(marked, ['one.com']);
+  ctx.confirmRegistration();
+  ctx.registerSelectedDomains();
+  ctx.selectedDomains.value = selected.slice(1);
+  ctx.confirmRegistration();
+  ctx.selectedDomains.value = selected;
+  ctx.registerSelectedDomains();
+  rows[2].status = 'Taken';
+  ctx.confirmRegistration();
+  rows[2].status = 'NotFound';
   ctx.registerSelectedDomains();
   ctx.tokenStore.token = null;
-  confirm();
-  assert.equal(sent.length, 1);
+  ctx.confirmRegistration();
+  assert.equal(sent.length, 0);
+  ctx.tokenStore.token = 'admin-session';
+  ctx.registerSelectedDomains();
+  ctx.confirmRegistration();
+  ctx.confirmRegistration();
+  assert.deepEqual(sent.map(x=>x.data), [{registerType:'fixture-b',confirmed:true,domains:['d2.com','d3.com','d4.com']}]);
+  assert.deepEqual(marked, ['d2.com,d3.com,d4.com']);
 });
 test('batch detail errors stay in the open dialog and can be retried', async () => {
   const source = fs.readFileSync(new URL('../src/components/BulkCheck.vue', import.meta.url), 'utf8');

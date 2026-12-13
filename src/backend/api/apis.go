@@ -41,11 +41,19 @@ func WebSettingList(c *fiber.Ctx) error {
 	registerApis := make([]string, 0)
 	whoisApis := make([]string, 0)
 	proxyConfigured := false
+	var bulkLimit int
 	if token, ok := strings.CutPrefix(c.Get("Authorization"), "Bearer "); ok && validAdminToken(token) {
+		bulkLimit = cfg.BulkCheckConcurrencyLimit
 		for _, api := range cfg.RegisterApis {
+			if !strings.Contains(api.ApiUrl, "{domain}") {
+				continue
+			}
 			registerApis = append(registerApis, api.ApiName)
 		}
 		for _, api := range cfg.WhoisApis {
+			if !strings.Contains(api.ApiUrl, "{domain}") {
+				continue
+			}
 			whoisApis = append(whoisApis, api.ApiName)
 		}
 		proxyConfigured = strings.TrimSpace(cfg.SocketProxyHost) != "" && cfg.SocketProxyPort > 0
@@ -53,17 +61,19 @@ func WebSettingList(c *fiber.Ctx) error {
 
 	c.Set("Cache-Control", "no-store")
 	return c.JSON(fiber.Map{
-		"webCheckDomainLimit": cfg.WebCheckDomainLimit,
-		"typoDefaultCcTlds":   cfg.TypoDefaultCcTlds,
-		"registerApis":        registerApis,
-		"whoisApis":           whoisApis,
-		"proxyConfigured":     proxyConfigured,
+		"webCheckDomainLimit":       cfg.WebCheckDomainLimit,
+		"typoDefaultCcTlds":         cfg.TypoDefaultCcTlds,
+		"registerApis":              registerApis,
+		"whoisApis":                 whoisApis,
+		"proxyConfigured":           proxyConfigured,
+		"bulkCheckConcurrencyLimit": bulkLimit,
 	})
 }
 
 func SettingUpdate(c *fiber.Ctx) error {
 	newConfig := new(struct {
 		config.Config
+		Revision      string            `json:"revision"`
 		SecretActions map[string]string `json:"secretActions"`
 	})
 	if err := c.BodyParser(newConfig); err != nil {
@@ -72,7 +82,10 @@ func SettingUpdate(c *fiber.Ctx) error {
 		return c.Status(400).SendString("invalid settings payload")
 	}
 
-	err := config.UpdateConfig(newConfig.Config, newConfig.SecretActions)
+	settings, err := config.UpdateSettings(newConfig.Config, newConfig.Revision, newConfig.SecretActions)
+	if errors.Is(err, config.ErrSettingsChanged) {
+		return c.Status(409).SendString(err.Error())
+	}
 	if err != nil {
 		// Error updating the config
 		log.Error("Update config error: ", err)
@@ -89,7 +102,7 @@ func SettingUpdate(c *fiber.Ctx) error {
 	log.Info("Update config success")
 
 	c.Set("Cache-Control", "no-store")
-	return c.JSON(config.PublicSettings())
+	return c.JSON(settings)
 }
 
 // TestProxyConnection verifies either the draft SOCKS5 settings in the request body or the saved proxy settings.

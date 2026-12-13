@@ -175,3 +175,43 @@ func TestProxyValidationAndNormalization(t *testing.T) {
 		t.Fatalf("rejected valid SOCKS5 proxy config: %v", err)
 	}
 }
+
+func TestSettingsRevisionAndLegacyTemplate(t *testing.T) {
+	original, originalPath := GetConfig(), configFile
+	t.Cleanup(func() { mu.Lock(); config, configFile = original, originalPath; mu.Unlock() })
+	t.Setenv("POWERWHOIS_ADMIN_USER", "fixture")
+	t.Setenv("POWERWHOIS_ADMIN_PASSWORD", "test")
+	t.Setenv("POWERWHOIS_JWT_SECRET", strings.Repeat("a", 32))
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	err := os.WriteFile(path, []byte(`whoisApis:
+ - apiName: broken
+   apiUrl: "https://example.org/fixed"
+   freeText: [available]
+   takenText: [taken]
+   concurrencyLimit: 1
+`), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Load(path); err != nil {
+		t.Fatal(err)
+	}
+	c := GetConfig()
+	if Validate(c) == nil {
+		t.Fatal("accepted a fixed URL")
+	}
+	rev := PublicSettings()["revision"].(string)
+	c.WhoisApis[0].ApiUrl = ""
+	c.DnsRate = 7
+	s, err := UpdateSettings(c, rev, nil)
+	if err != nil || s["revision"] == rev || GetConfig().WhoisApis[0].ApiUrl == "" {
+		t.Fatal("masked save", err)
+	}
+	if _, err := UpdateSettings(c, rev, nil); err != ErrSettingsChanged {
+		t.Fatal("stale write", err)
+	}
+	c.RegisterApis = []RegisterApi{{ApiName: "bad", ApiUrl: "https://example.org/{Domain}", SuccessText: []string{"OK"}, FailText: []string{"NO"}, ConcurrencyLimit: 1}}
+	if _, err := UpdateSettings(c, s["revision"].(string), nil); err == nil {
+		t.Fatal("fixed registration template")
+	}
+}

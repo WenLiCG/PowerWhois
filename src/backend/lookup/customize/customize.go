@@ -2,6 +2,7 @@ package customize
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,6 +42,11 @@ func CustomizeLookupContext(ctx context.Context, domain string, queryType string
 		return domainInfo, fmt.Errorf("%w: %s", lookuperror.ErrorInvalidQueryType, queryType)
 	}
 
+	if !strings.Contains(apiInfo.ApiUrl, "{domain}") {
+		domainInfo.Source = "local-validation"
+		return domainInfo, fmt.Errorf("接口「%s」的 URL 必须包含 {domain}", apiInfo.ApiName)
+	}
+
 	apiUrl := strutil.TemplateReplace(apiInfo.ApiUrl, map[string]string{
 		"domain": domain,
 	})
@@ -55,11 +61,6 @@ func CustomizeLookupContext(ctx context.Context, domain string, queryType string
 
 	if err != nil {
 		log.Errorf("Request whois api %s response error: %v", apiInfo.ApiName, err)
-		if response != "" {
-			domainInfo.RawResponse = response
-		} else {
-			domainInfo.RawResponse = err.Error()
-		}
 		return domainInfo, err
 	}
 
@@ -84,15 +85,20 @@ func CustomizeLookupContext(ctx context.Context, domain string, queryType string
 
 func getResponse(ctx context.Context, apiURL string) (string, error) {
 	cfg := config.GetConfig()
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.WhoisTimeout)*time.Second)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return "", lookuperror.ErrorCustomizeApiServerResponse
 	}
-	client := &http.Client{Transport: network.Transport{Base: http.DefaultTransport, Protocol: "custom"}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: network.NewTransport(http.DefaultTransport, "custom", time.Duration(cfg.WhoisTimeout)*time.Second), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
+		// Never expose the custom URL (including credentials) in errors.
+		if errors.Is(err, lookuperror.ErrorQueueTimeout) {
+			return "", fmt.Errorf("%w: %w", lookuperror.ErrorQueueTimeout, context.DeadlineExceeded)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", context.DeadlineExceeded
+		}
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -102,10 +108,16 @@ func getResponse(ctx context.Context, apiURL string) (string, error) {
 	if resp.StatusCode == 429 {
 		return "", lookuperror.ErrorRateLimited
 	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return "", lookuperror.ErrorUpstreamUnavailable
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", lookuperror.ErrorCustomizeApiServerResponse
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024+1))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "", context.DeadlineExceeded
+	}
 	if err != nil || len(data) > 2*1024*1024 {
 		return "", lookuperror.ErrorCustomizeApiServerResponse
 	}

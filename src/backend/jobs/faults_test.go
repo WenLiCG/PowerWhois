@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/redis/go-redis/v9"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -285,4 +286,293 @@ func TestResultPaginationBoundsBytesWithoutSkippingInputs(t *testing.T) {
 	if _, e := s.Results(ctx, task.ID, 1, 1, false); e == nil {
 		t.Fatal("empty stored result silently treated as an unfinished input")
 	}
+}
+
+type controlFault struct {
+	lostPublicationReply
+	before, readback  bool
+	armed, unreadable atomic.Bool
+}
+
+func (h *controlFault) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "get" && h.unreadable.CompareAndSwap(true, false) {
+			return errors.New("readback unavailable")
+		}
+		if cmd.Name() == "eval" && cmd.Args()[1] == saveScript && h.armed.CompareAndSwap(true, false) {
+			if !h.before {
+				if err := next(ctx, cmd); err != nil {
+					return err
+				}
+			}
+			h.unreadable.Store(h.readback)
+			return errors.New("control failed")
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestControlLostReplyStopsMatchingWorker(t *testing.T) {
+	for _, test := range []struct {
+		action, target   string
+		before, readback bool
+	}{
+		{"pause", "paused", false, false}, {"cancel", "canceled", false, false},
+		{"pause", "paused", false, true}, {"pause", "running", true, false},
+	} {
+		t.Run(test.action+"-"+test.target, func(t *testing.T) {
+			r := testutil.Redis(t)
+			h := &controlFault{before: test.before, readback: test.readback}
+			r.AddHook(h)
+			s := New(r, "control:")
+			var calls atomic.Int32
+			entered, release := make(chan struct{}), make(chan struct{})
+			s.Query = func(ctx context.Context, d, m string, timeout, retries int) lookupinfo.QueryResult {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				return lookupinfo.QueryResult{Domain: d, Status: "unknown"}
+			}
+			ctx := context.Background()
+			task, _, err := s.Create(ctx, Request{Domains: []string{"a.com", "b.com", "c.com"}, Concurrency: 1}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- s.runTask(ctx, task.ID) }()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("worker never started")
+			}
+			h.armed.Store(true)
+			got, err := s.Control(ctx, task.ID, test.action)
+			if test.readback && !errors.Is(err, ErrControlUnconfirmed) || test.before && err == nil || !test.before && !test.readback && err != nil {
+				t.Error("control outcome", got, err)
+			}
+			if !test.before {
+				got, err = s.Control(ctx, task.ID, test.action)
+				if err != nil || got.State != test.target {
+					t.Error("idempotent control", got, err)
+				}
+			}
+			close(release)
+			if err = <-done; err != nil {
+				t.Fatal(err)
+			}
+			got, err = s.Get(ctx, task.ID)
+			if test.before {
+				if err != nil || got.State != "completed" || got.Completed != 3 {
+					t.Fatal("failed write stopped worker", got, err)
+				}
+				return
+			}
+			if err != nil || got.State != test.target || calls.Load() != 1 || got.Completed != 0 {
+				t.Fatal("late dispatch or commit", got, calls.Load(), err)
+			}
+			_, err = s.Control(ctx, task.ID, "resume")
+			if test.action == "cancel" {
+				if !errors.Is(err, ErrConflict) {
+					t.Fatal("resumed canceled task")
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = s.runTask(ctx, task.ID); err != nil || calls.Load() != 4 {
+					t.Fatal("resume", err, calls.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestMissingHistoryAndRunningTaskIsolation(t *testing.T) {
+	ctx := context.Background()
+	r := testutil.Redis(t)
+	s := New(r, "history:")
+	task, _, err := s.Create(ctx, Request{Domains: []string{"example.com"}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		id := fmt.Sprint(i)
+		r.LPush(ctx, s.Prefix+"tasks", id)
+	}
+	if err = r.Do(ctx, "ZADD", s.Prefix+"queued", "0", "89").Err(); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.ListPage(ctx, 0, 100)
+	if err != nil || len(page.Items) != 0 || len(page.Warnings) != 100 || page.NextOffset != 100 {
+		t.Fatal(page, err)
+	}
+	page, err = s.ListPage(ctx, page.NextOffset, 100)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != task.ID || page.NextOffset != -1 {
+		t.Fatal(page, err)
+	}
+	s.Query = func(ctx context.Context, d, m string, timeout, retries int) lookupinfo.QueryResult {
+		if d == "example.com" {
+			r.Del(ctx, s.key(task.ID, "meta"))
+		}
+		return lookupinfo.QueryResult{Domain: d, Status: "unknown"}
+	}
+	stop := start(t, s)
+	defer stop()
+	<-s.Ready
+	next, _, err := s.Create(ctx, Request{Domains: []string{"next.com"}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTask(t, s, next.ID, func(x Task) bool { return x.State == "completed" })
+	if n := r.Exists(ctx, s.key(task.ID, "meta"), s.key(task.ID, "results")).Val(); n != 0 {
+		t.Fatal("recreated missing metadata or committed a result")
+	}
+	if r.LLen(ctx, s.Prefix+"tasks").Val() != 102 || r.LLen(ctx, s.key(task.ID, "input")).Val() != 1 {
+		t.Fatal("missing evidence removed")
+	}
+	if _, err = s.Get(ctx, task.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if err = r.HSet(ctx, s.key("89", "meta"), "wrong", "type").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ListPage(ctx, 0, 100); err == nil {
+		t.Fatal("wrong type silently skipped")
+	}
+}
+
+func TestRecoveredTaskUsesCurrentConcurrency(t *testing.T) {
+	ctx := context.Background()
+	s := New(testutil.Redis(t), "cap:")
+	cap := config.GetConfig().BulkCheckConcurrencyLimit
+	names := make([]string, cap+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("host%d.com", i)
+	}
+	task, _, err := s.Create(ctx, Request{Domains: names}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.Concurrency = cap + 1
+	task.State = "paused"
+	if err = s.save(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Control(ctx, task.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	entered := make(chan struct{}, cap+1)
+	s.Query = func(ctx context.Context, d, m string, timeout, retries int) lookupinfo.QueryResult {
+		entered <- struct{}{}
+		<-release
+		return lookupinfo.QueryResult{Domain: d, Status: "unknown"}
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.runTask(ctx, task.ID) }()
+	for range cap {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("not enough workers")
+		}
+	}
+	select {
+	case <-entered:
+		t.Error("exceeded server cap")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	stored, err := s.Get(ctx, task.ID)
+	if err != nil || stored.Concurrency != cap+1 || stored.EffectiveConcurrency != cap || stored.Completed != cap+1 {
+		t.Fatal(stored, err)
+	}
+}
+
+func TestEvidenceAndRetryReplay(t *testing.T) {
+	ctx := context.Background()
+	r := testutil.Redis(t)
+	s := New(r, "evidence:")
+	states := []string{"registered", "not_found", "unknown", "error", "timeout"}
+	names := []string{"one.com", "two.com", "three.com", "four.com", "five.com"}
+	s.Query = func(ctx context.Context, d, m string, timeout, retries int) lookupinfo.QueryResult {
+		return lookupinfo.QueryResult{Domain: d, Status: states[slices.Index(names, d)], RawResponse: strings.Repeat("a", 3014)}
+	}
+	baseline, err := Normalize(Request{Domains: []string{"EXAMPLE.COM"}, Evidence: "all"})
+	raw, _ := json.Marshal(baseline)
+	if err != nil || string(raw) != `{"domains":["example.com"],"mode":"whoisQuery","concurrency":15,"timeout":30,"retries":0}` {
+		t.Fatal("legacy fingerprint changed", err, string(raw))
+	}
+	for _, policy := range []string{"all", "exceptions", "none"} {
+		request := Request{Domains: names, Evidence: policy}
+		parent, _, err := s.Create(ctx, request, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.runTask(ctx, parent.ID); err != nil {
+			t.Fatal(err)
+		}
+		if policy == "all" {
+			request.Evidence = ""
+		}
+		if same, reused, err := s.Create(ctx, request, policy); err != nil || !reused || same.ID != parent.ID {
+			t.Fatal("old creation key not replayed", err)
+		}
+		if _, _, err = s.Create(ctx, Request{Domains: names, Evidence: policy, Name: "different"}, policy); !errors.Is(err, ErrConflict) {
+			t.Fatal("name not fingerprinted", err)
+		}
+		if policy != "all" {
+			if _, _, err = s.Create(ctx, Request{Domains: names}, policy); !errors.Is(err, ErrConflict) {
+				t.Fatal("policy not fingerprinted", err)
+			}
+		}
+		page, err := s.Results(ctx, parent.ID, 0, 1000)
+		if err != nil || len(page.Items) != len(names) {
+			t.Fatal(err, len(page.Items))
+		}
+		for i, row := range page.Items {
+			omitted := policy == "none" || policy == "exceptions" && i == 0
+			if row.RawResponseOmitted != omitted || (row.RawResponse == "") != omitted || row.Status != states[i] || row.Order != i {
+				t.Fatalf("policy %s index %d", policy, i)
+			}
+		}
+		usage, err := r.MemoryUsage(ctx, s.key(parent.ID, "results")).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("policy %s: %d bytes, 5 records containing 3014 bytes before retention", policy, usage)
+		key := "retry-" + policy
+		responses := make(chan Task, 5)
+		for range cap(responses) {
+			go func() {
+				child, e := s.RetryFailed(ctx, parent.ID, key)
+				if e != nil {
+					t.Error(e)
+				}
+				responses <- child
+			}()
+		}
+		child := <-responses
+		if child.Total != 3 || child.Evidence != policy || child.ParentTaskID != parent.ID {
+			t.Fatal("bad retry", child)
+		}
+		for i := 1; i < cap(responses); i++ {
+			if (<-responses).ID != child.ID {
+				t.Fatal("duplicate child")
+			}
+		}
+		parent.State = "queued"
+		if err = s.save(ctx, parent); err != nil {
+			t.Fatal(err)
+		}
+		replay, e := s.RetryFailed(ctx, parent.ID, key)
+		if e != nil || replay.ID != child.ID {
+			t.Fatal("replay rechecked parent state", e)
+		}
+	}
+	checkBackup(t, s)
 }

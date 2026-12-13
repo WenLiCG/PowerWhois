@@ -14,6 +14,16 @@
 
 每个结果包含 `domain/status/source/queriedAt/queryError/rawResponse` 及原有注册日期、NS 等字段。`queriedAt` 是 UTC；旧数据导入时没有可靠查询时间，留空并标记 `source=legacy-import`。原 Web 的 `registerStatus` 字段仍保留为兼容别名。
 
+已注册结果若能提取注册商，JSON 还会带有 `registrar`。`errorCode` 为可选诊断码，旧结果和部分错误可能没有该字段。自动化先看 `status`，再结合 `errorCode` 和 `queryError` 定位原因。
+
+| 诊断码 | 建议核对 |
+|---|---|
+| `queue_timeout` | 等待本地并发或速率配额时耗尽总时限，可降低并发或调整单域名时限 |
+| `upstream_timeout` | 网络或上游处理阶段超时，核对该协议时限及网络情况 |
+| `retry_budget_exhausted` | 等待下一次重试时总时限已用完 |
+| `rate_limited`、`upstream_unavailable`、`proxy_failed` | 上游限流、暂时不可用、代理异常 |
+| `unsupported_tld`、`parse_failed`、`reserved`、`no_delegation` | 后缀支持、响应解析、保留域名或缺失 DNS 委派，均不足以证明可注册 |
+
 `domainStatus` 是 `rawDomainStatus` 的生命周期摘要，仅对已注册结果有意义：Hold、Inactive、PendingDelete、RedemptionPeriod 优先；`ok/active` 或只有 client/server 的 delete、renew、transfer、update prohibited 锁定时为 Active（注册局在有锁定时不返回 `ok`，如 example.com）；其他组合（例如 autoRenewPeriod）为 Unknown。网页批量结果对未注册行显示“—”。
 
 Typo 生成结果不包含原域名本身。批量或同步查询中有无效域名时整批拒绝，错误为 `invalid domain at line N: "原值"`，其中 N 是提交数组中的位置（Web 与 CLI 会先去掉空行）；网页上传会换算成文件实际行号。
@@ -27,6 +37,8 @@ Typo 生成结果不包含原域名本身。批量或同步查询中有无效域
 ## 权限与凭据
 
 管理员登录后可在「系统设置」更换密码。空值或全空白输入不能作为新密码。保存后请用新密码重新登录。更换密码不需要重启，也不会更改 CLI 和 MCP 的查询 token。
+
+编辑管理设置时请带上最近一次读取或保存成功返回的 `revision`。若其他窗口已保存或后端重启，提交过期版本会收到 409。保留本地草稿，重新加载后逐项核对。旧客户端若不带 `revision` 仍可提交，存在覆盖风险。自定义查询与注册商 URL 需包含字面占位符 `{domain}`，例如 `https://provider.example/check?name={domain}`。沿用旧地址时编辑框留空。`templateInvalid=true` 表示旧地址缺少必要占位符，该接口需要修复后才能使用。
 
 管理页更换 SOCKS5 主机并沿用已存密码时，测试或保存前会显示新目的地址供确认。直接调用管理 API 的客户端应自行确认目标主机再使用 `secretActions.socketProxyPassword=keep`。管理员下载和清空日志仅处理 `typonamer.log` 及本服务按时间轮转的日志文件。
 
@@ -47,22 +59,28 @@ powerwhois query --mode dns example.com example.org
 powerwhois query --mode whois --timeout 30 --retries 1 example.com
 powerwhois typo --domain example.com --types skipLetter,doubleLetter --tlds net,org
 powerwhois tasks create --file domains.txt --mode mixed --concurrency 16 --timeout 30 --retries 1 --key inventory-20261103
-powerwhois tasks create --file - --mode whois < domains.txt
+powerwhois tasks create --name "库存复核" --evidence exceptions --file - --mode whois < domains.txt
 powerwhois tasks list --limit 100
 powerwhois tasks get --id TASK_ID
 powerwhois tasks pause --id TASK_ID
 powerwhois tasks resume --id TASK_ID
 powerwhois tasks cancel --id TASK_ID
-powerwhois tasks retry --id TASK_ID
-powerwhois tasks results --id TASK_ID --offset 0 --limit 1000
+powerwhois tasks retry --id TASK_ID --key inventory-retry-1
+powerwhois tasks wait --id TASK_ID --interval 2
+powerwhois tasks results --id TASK_ID --offset 0 --limit 1000 --status not_found,unknown
 powerwhois tasks export --id TASK_ID --format csv --offset 0 --limit 1000 > page-0.csv
+powerwhois tasks export --id TASK_ID --format csv --all --status not_found > matches.csv.tmp && mv matches.csv.tmp matches.csv
 ```
 
 参数必须在位置域名之前。文件每行一个域名，允许 UTF-8 BOM；空行忽略。标准输出默认 JSON，CSV 导出除外；错误只写标准错误。退出码：0 请求成功；2 参数错误；3 认证失败；4 不存在；5 状态或幂等冲突；1 网络/服务失败。成功响应中仍可能有单个域名的 `error/timeout`，需检查结果状态。
 
+`tasks wait` 每隔 1–3600 整秒轮询一次，默认 2 秒，遇到 429 遵守 `Retry-After`。输出最终任务 JSON，`completed` 退出 0，`paused/canceled/failed` 退出 6。中止等待不会取消服务器任务。
+
+`tasks export --format csv --all` 要求任务已完成且服务器支持 `verified-export`。不能同时指定 `--offset`，即使为 0 也不行。`--limit` 控制每次请求的页大小。导出中途失败时已经写出的标准输出无法收回，示例只在成功后替换目标 CSV。普通单页 CSV 的标准错误保持单行游标格式。
+
 Web 批量、CLI、API 和 MCP 省略并发数时取 15 与服务端批量上限中的较小值；服务端 DNS 和 WHOIS 默认最大并发也为 15，网页即时查询默认并发为 15。RDAP 保留独立限流配置；WHOIS 模式优先使用 RDAP 时，仍受 RDAP 上限约束。并发数不等于每秒请求数。已有部署需更新对应配置字段，升级程序不会覆盖现有配置。TXT 含无效域名时整批拒绝，不静默跳过；按提示修正或将无效项单独保存后重新提交。Excel 不是原生上传格式，应先按工作表含义提取域名列为 TXT，勿执行公式或统一跳过首行。
 
-批量创建立即返回 ID，CLI 退出不会停止任务。`--timeout` 是包括重试、协议限流等待在内的**每域名总时限**；`--retries` 为最多 5 次额外瞬时错误重试。后端的各协议超时也会生效。单批最多 100 万输入，HTTP body 最多 100 MiB，Web TXT 最多 50 MiB；这些是输入上限，不是吞吐性能承诺。
+批量创建立即返回 ID，CLI 退出不会停止任务。`--timeout` 是包括重试、协议限流等待在内的**每域名总时限**；`--retries` 为最多 5 次额外瞬时错误重试。本地等待会占用每域名总时限，网络阶段另受各协议的超时限制。并发与每秒速率独立生效，增加 worker 无法提高上游限额。单批最多 100 万输入，HTTP body 最多 100 MiB，Web TXT 最多 50 MiB；这些是输入上限，不是吞吐性能承诺。
 
 ## HTTP API
 
@@ -97,19 +115,45 @@ with urllib.request.urlopen(request, timeout=60) as response:
 
 错误结构为 `{"error":{"code":"invalid_request","message":"..."}}`：400 输入不合法，401 未认证，404 不存在，409 状态/幂等冲突，429 请求过快（读取 `Retry-After`），503 存储暂不可用。服务限制每来源 IP 每分钟 30 次同步查询、60 次创建任务、1200 次 v1 请求；登录 5 次。反向代理默认不信任任意来源转发的 IP，多个远程客户端可能共用代理侧计数。
 
-结果列表默认不返回原文（`includeRaw=false`），需要原文时使用 `GET /api/v1/tasks/{id}/results/{index}`，其中 index 是结果的 order；也可显式 `includeRaw=true`。同步 `/query` 原文预览上限为每域名 64 KiB，截断时 `rawResponseTruncated=true`；需要完整证据请先创建持久任务。同步总结果超过 8 MiB 返回 413，请改为任务分页。
+结果列表默认不返回原文（`includeRaw=false`），需要原文时使用 `GET /api/v1/tasks/{id}/results/{index}`，其中 index 是结果的 order；也可显式 `includeRaw=true`。同步 `/query` 原文预览上限为每域名 64 KiB，截断时 `rawResponseTruncated=true`；需要完整原文请先创建 `evidence=all` 的持久任务。同步总结果超过 8 MiB 返回 413，请改为任务分页。
 
-CLI 导出 CSV 时，标准输出只包含 CSV。标准错误中的 `nextOffset=N` 可作为下一次导出的 `--offset N`，值为 `-1` 时结束。缺失或无效的游标会使该次导出失败，调用脚本应检查退出码。
+CLI 单页导出 CSV 时，标准输出只包含 CSV。标准错误中的 `nextOffset=N` 可作为下一次导出的 `--offset N`，值为 `-1` 时结束。缺失或无效的游标会使该次导出失败，调用脚本应检查退出码。
 
-### 任务与分页规则
+### 创建、控制与重查
 
-开始或继续执行前，worker 会核对 Redis 输入列表长度与任务总量、已存结果条数与完成计数。数量不符的任务进入 `failed`，已有结果仍可读取。先核对 Redis 和一致备份、恢复缺失数据，再对该任务执行 `resume`。此检查不校验每条记录的内容，混用不同时间点的元数据或索引仍可能需要停机恢复。
+`POST /tasks` 支持可选 `name`，去除首尾空白后最多 80 个字符，空名称省略。`evidence` 决定持久任务如何保留上游原文，两者都只用于创建任务，同步 `/query` 传入这两个字段会收到 400。策略只影响新任务，历史任务沿用 `all`，重查子任务继承父策略。
 
-任务状态：`queued → running → completed`，也可 `paused/canceled/failed`。暂停后可继续，取消后只保留已有结果，不能继续；存储类失败可修复后 resume。错误域名本身不使任务失败，仍会计入 completed。任务按 FIFO 排队，一次执行一批，批内并发受服务端上限限制。
+| evidence | 存储内容 |
+|---|---|
+| 省略、空字符串或 `all` | 默认保留可用的全部原文 |
+| `exceptions` | 仅丢弃 `registered` 的原文，保留未找到、未知、超时及错误的可用原文 |
+| `none` | 只留结构化结果、来源、查询时间与错误信息 |
 
-创建时请设置稳定的 `Idempotency-Key`（最多 128 字节）：相同键和规范化参数返回原 ID；不同参数返回 409。键与任务一起长期保留，**没有自动过期**。未提供键时，每次创建是独立任务。pause/resume/cancel 对已处于目标状态的任务是幂等操作；`retry` 每调用一次都新建带 parentTaskId 的任务，丢失响应时先查任务列表，不要盲重试。
+`rawResponseAvailable=true` 表示当前摘要省略了可按序号读取的原文。`rawResponseOmitted=true` 表示按策略丢弃，日后无法补取当时的原文。上游本来就没有正文时，两者都可能为空。同步预览截断另用 `rawResponseTruncated` 表示。
 
-`offset` 是规范化后**输入数组的位置**，不是已完成结果数量；`limit` 为 1–1000，但结果和导出还有约 8 MiB 的编码预算，单条最多 16 MiB，因此一页可能少于 limit 条，必须使用服务端返回的游标，不能自行加 limit。运行中的页面可能为空，但仍必须按 `nextOffset` 前进；`-1` 表示末页。任务完成后从 0 重新读取可获得完整结果。导出附带 `X-Task-State` 和 `X-Export-Consistency`（complete/partial）；只有 completed 为 complete。CSV 用 `X-Next-Offset` 响应头，后续页合并时只保留首份表头。Web 导出自动分页；CLI/MCP 一次导出一页，避免大结果塞入模型上下文。活动任务的跨页导出不提供同一时刻快照，要完整稳定导出应等待完成或暂停。
+每次实际执行按原请求 `concurrency`、当前服务器批量并发上限及任务总数三者取小，`effectiveConcurrency` 记录执行时的值，旧任务或首次排队时可能省略。排队任务按 FIFO 逐批执行。暂停后可继续，取消后保留已有结果且不能继续。单个域名报错仍会计入完成数。服务端在执行前核对输入和结果计数，异常任务标为 `failed`，核对完整 Redis 备份并修复后再继续。暂停、取消、继续允许重复发送。收到 503 `control_unconfirmed` 表示未能确认状态，先刷新任务。
+
+请求创建或重查时，建议为每次主动提交生成一个 `Idempotency-Key`（最多 128 字节）。创建同键、同规范化输入和参数返回原 ID。重查同键、同父 ID 时返回第一次关联的子任务，即使此后父任务已继续。跨操作、跨父任务或创建参数冲突均返回 409。幂等记录长期保留。未传键时，每次请求都会独立创建。`retry` 只处理已停止任务中状态为 `error/timeout/unknown` 的域名，子任务带 `parentTaskId`，保留原记录。没有异常项则返回 400。收到不确定回执时先核对历史，支持幂等重查时沿用原键，主动发起另一轮时换新键。
+
+### 分页、筛选和导出
+
+读取任务列表或单个任务时，`X-Task-Features` 返回能力名称 `retry-idempotency,status-filter,merge-csv,evidence,verified-export,registrar-csv`。混合版本先升级服务端。旧服务可能忽略未知参数，无法确认能力时勿承诺可安全重发、按筛选下载或合并结果。
+
+- 任务列表按历史 ID 分页。若出现 `warnings: [{"id":"…","code":"missing_meta"}]`，表示该 ID 的元数据缺失，其他任务仍可读取。按 `nextOffset` 翻页，即使当前页为空。不要手删 Redis 键，详见[恢复预检](DEPLOYMENT.md#backup-preflight)。
+- 结果和导出的 `offset` 是规范化后的输入序号，`limit` 为 1–1000。默认按输入区间读取，指定 `status=not_found,unknown` 后按整批状态筛选，`limit` 限制命中数。五种状态均可组合，按逗号分隔，去空白和重复项，显式空值及无效项返回 400。每页最多扫描 1000 个输入，还受读取时间、字节及约 8 MiB 编码预算约束，单条最多 16 MiB。短页和空页均可能有后续数据，始终按服务器返回的首个未消费位置前进，`-1` 表示末页。
+- 筛选后的 JSON 中 `total` 仍为输入总数，`statuses` 回显状态，`matchedTotal` 为任务级命中数。CSV 对应 `X-Result-Statuses` 和 `X-Matched-Total`。检查回显与请求是否一致。进行中任务的命中数是当时观测值，完整下载请等待任务完成并从 0 开始。
+- 导出读取 `X-Task-State`、`X-Task-Total`、`X-Task-Completed`、`X-Result-Count` 和 `X-Next-Offset`。完成态通过计数及本页输入、顺序、域名核验后返回 `X-Export-Consistency: complete` 和 `X-Export-Verified: page`。其他状态为 `partial`。只有各页都是同一完成态、游标连续推进至 -1 且累计实际条数符合总数或筛选目标数时，才能确认整个文件完整。CSV 保留首个表头，带换行的引号字段按 CSV 记录解析。旧服务缺少校验头时，完整性未经核验。
+- 409 `task_inconsistent` 表示存储与记录不一致。停止交付完整文件，核对一致备份。其他位置完好的原文仍可按 `GET /tasks/{id}/results/{index}` 单独取回。
+
+### 导出含注册商的 CSV
+
+普通 CSV 保持原有列顺序。需要注册商时，请先确认服务支持 `registrar-csv`，再请求 `GET /tasks/{id}/export?format=csv&includeRegistrar=true&status=registered`。`status` 可以省略或选择其他状态。每页核对 `X-Include-Registrar: true`，最后一列为 `Registrar`，没有可靠注册商数据时留空。`includeRegistrar` 仅支持 `true` 或 `false`，使用 JSON 或 `retryTaskId` 合并导出时请省略该参数，否则会返回 400。
+
+### 合并一轮重查结果
+
+在父任务上请求 `GET /tasks/{id}/export?format=csv&retryTaskId=CHILD_ID&offset=0&childOffset=0`。仅支持同一查询模式下已完成的父任务与一个直接子任务，不与 `status` 组合。子输入必须按顺序完整覆盖父任务最终的错误、超时和未知域名，否则返回 409 `retry_mismatch`。保留原任务与子任务，可分别独立下载。
+
+合并文件按父输入顺序输出，父任务异常位置替换为子任务实际结果，仍失败的保留最新失败状态。附加 `Original Status`、`Source Task ID` 和 `Retried At`。每页核对 `X-Parent-Task-Id`、`X-Retry-Task-Id`，将 `X-Next-Offset` 和 `X-Next-Child-Offset` 原样传入下一页。父游标到 -1 结束，此时子游标应等于 `X-Retry-Total`，各页 `X-Replaced-Count` 之和也应等于该数。累计 `X-Remaining-Errors` 查看仍有多少异常。任何一页失败都应停止交付并改查原记录。
 
 重启自动恢复之前 running 的任务，跳过已提交结果。单个结果和计数原子提交，输入不会被消费删除；中断时正在查询但未提交的域名可能重新向上游查询。不能承诺网络请求 exactly-once。Redis AOF everysec 遇到主机断电仍可能丢失最后约一秒数据，需要备份。历史不自动清理，请监控 Redis 内存和磁盘。
 
@@ -120,6 +164,8 @@ CLI 导出 CSV 时，标准输出只包含 CSV。标准错误中的 `nextOffset=
 ```json
 {"name":"create_task","arguments":{"domains":["example.com","example.org"],"mode":"mixed","timeout":30,"concurrency":8,"idempotencyKey":"inventory-20261103"}}
 ```
+
+`create_task` 支持可选 `name`、`evidence`。`retry_task` 可传 `idempotencyKey`。`results_task` 和 `export_task` 的 `status` 是逗号分隔的字符串。MCP 仍一次返回一页，按 `nextOffset` 继续。命令行的 `wait` 和 `--all` 没有增加 MCP 工具。
 
 默认 stdio：`powerwhois-mcp`。不要手工向它输入 CLI 命令，由 MCP 客户端启动并交换协议消息。输出只用于 MCP 协议。
 

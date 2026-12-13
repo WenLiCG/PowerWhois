@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"github.com/spf13/viper"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/net/idna"
@@ -26,6 +28,8 @@ var defaults = Config{LogLevel: "Info", WhoisTimeout: 5, DnsTimeout: 3, RdapTime
 	DnsConcurrency: 15, WhoisConcurrency: 15, RdapConcurrency: 4, DnsRate: 20, WhoisRate: 2, RdapRate: 4,
 	WebCheckConcurrencyLimit: 15, WebCheckDomainLimit: 500, BulkCheckConcurrencyLimit: 32, RetryMax: 2, RetryInterval: 1, AuthExpireDays: 1}
 var config = defaults
+var revision = uuid.NewString()
+var ErrSettingsChanged = errors.New("settings changed in another session")
 
 // RegisterChangeHook registers a callback invoked after configuration loads or updates.
 func RegisterChangeHook(fn func()) {
@@ -142,12 +146,13 @@ func Load(path string) error {
 	}
 	next.normalizeProxy()
 	next.normalizeRoutingTLDs()
-	if err := Validate(next); err != nil {
+	if err := validate(next, true); err != nil {
 		return err
 	}
 	mu.Lock()
 	configFile = path
 	config = clone(next)
+	revision = uuid.NewString()
 	mu.Unlock()
 	log.SetLevel(next.LogLevel)
 	notifyChangeHooks()
@@ -196,7 +201,11 @@ func clone(c Config) Config {
 
 // PublicSettings never returns reusable credentials, including secrets embedded in API URLs.
 func PublicSettings() map[string]interface{} {
-	c := GetConfig()
+	mu.RLock()
+	defer mu.RUnlock()
+	return publicSettings(config)
+}
+func publicSettings(c Config) map[string]interface{} {
 	data, _ := json.Marshal(c)
 	out := map[string]interface{}{}
 	json.Unmarshal(data, &out)
@@ -212,14 +221,19 @@ func PublicSettings() map[string]interface{} {
 			for _, item := range list {
 				a := item.(map[string]interface{})
 				a["urlConfigured"] = a["apiUrl"] != ""
+				a["templateInvalid"] = !strings.Contains(a["apiUrl"].(string), "{domain}")
 				a["apiUrl"] = ""
 			}
 		}
 	}
 	out["secrets"] = status
+	out["revision"] = revision
 	return out
 }
-func Validate(c Config) error {
+func Validate(c Config) error { return validate(c, false) }
+
+// Allow legacy fixed URLs on disk so one disabled provider cannot prevent startup.
+func validate(c Config, legacy bool) error {
 	if c.WhoisTimeout < 1 || c.WhoisTimeout > 120 || c.DnsTimeout < 1 || c.DnsTimeout > 120 || c.RdapTimeout < 1 || c.RdapTimeout > 120 {
 		return fmt.Errorf("timeouts must be 1..120 seconds")
 	}
@@ -248,6 +262,9 @@ func Validate(c Config) error {
 		if a.ApiName == "" || a.ConcurrencyLimit < 1 || a.ConcurrencyLimit > 256 {
 			return fmt.Errorf("invalid custom query API")
 		}
+		if !legacy && !strings.Contains(a.ApiUrl, "{domain}") {
+			return fmt.Errorf("API %q URL must contain {domain}", a.ApiName)
+		}
 		if names[a.ApiName] || !validAPI(a.ApiUrl, a.FreeText, a.TakenText) {
 			return fmt.Errorf("custom API needs a unique name, HTTP(S) URL and nonempty, distinct response markers")
 		}
@@ -257,6 +274,9 @@ func Validate(c Config) error {
 	for _, a := range c.RegisterApis {
 		if a.ApiName == "" || a.ConcurrencyLimit < 1 || a.ConcurrencyLimit > 256 {
 			return fmt.Errorf("invalid registration API")
+		}
+		if !legacy && !strings.Contains(a.ApiUrl, "{domain}") {
+			return fmt.Errorf("API %q URL must contain {domain}", a.ApiName)
 		}
 		if names[a.ApiName] || !validAPI(a.ApiUrl, a.SuccessText, a.FailText) {
 			return fmt.Errorf("registration API needs a unique name, HTTP(S) URL and nonempty, distinct response markers")
@@ -289,6 +309,32 @@ func validAPI(address string, positive, negative []string) bool {
 func UpdateConfig(next Config, secretActions ...map[string]string) error {
 	mu.Lock()
 	defer mu.Unlock()
+	return updateLocked(next, secretActions...)
+}
+
+func UpdateSettings(next Config, expected string, actions map[string]string) (map[string]interface{}, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	if expected != "" && expected != revision {
+		return nil, ErrSettingsChanged
+	}
+	if err := updateLocked(next, actions); err != nil {
+		return nil, err
+	}
+	return publicSettings(config), nil
+}
+
+func updateLocked(next Config, secretActions ...map[string]string) error {
+	for _, a := range next.WhoisApis {
+		if a.ApiUrl != "" && !strings.Contains(a.ApiUrl, "{domain}") {
+			return fmt.Errorf("API %q URL must contain {domain}", a.ApiName)
+		}
+	}
+	for _, a := range next.RegisterApis {
+		if a.ApiUrl != "" && !strings.Contains(a.ApiUrl, "{domain}") {
+			return fmt.Errorf("API %q URL must contain {domain}", a.ApiName)
+		}
+	}
 	next.authPasswordHash = config.authPasswordHash
 	setPassword := false
 	if len(secretActions) > 0 {
@@ -373,13 +419,14 @@ func UpdateConfig(next Config, secretActions ...map[string]string) error {
 	}
 	next.normalizeProxy()
 	next.normalizeRoutingTLDs()
-	if err := Validate(next); err != nil {
+	if err := validate(next, len(secretActions) > 0); err != nil {
 		return err
 	}
 	if err := WriteConfig(next); err != nil {
 		return err
 	}
 	config = clone(next)
+	revision = uuid.NewString()
 	log.SetLevel(next.LogLevel)
 	go notifyChangeHooks()
 	return nil

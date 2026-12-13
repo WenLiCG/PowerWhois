@@ -48,10 +48,10 @@ const options = computed(() => [
 watch(
     () => [tokenStore.token, settingStore.whoisApis],
     ([token, apis]) => {
-        if (!token && (queryType.value === "whoisQueryWithProxy" || apis.includes(queryType.value))) {
+        if (!token && !["whoisQuery", "dnsQuery", "mixedQuery"].includes(queryType.value)) {
             queryType.value = "whoisQuery";
         } else if (
-            token &&
+            token && settingStore.loaded &&
             !["whoisQuery", "whoisQueryWithProxy", "dnsQuery", "mixedQuery"].includes(queryType.value) &&
             !apis.includes(queryType.value)
         ) {

@@ -57,7 +57,7 @@ async function onSubmit() {
         const { data } = await api.post("/login", { username: username.value.trim(), password: password.value });
         setUserName(data.username);
         setToken(data.token);
-        send(JSON.stringify({ event: "adminAuth", data: data.token }), false);
+        send(JSON.stringify({ event: "adminAuth", data: data.token, legacyBulk: false }), false);
         password.value = "";
         emit("login-success");
     } catch (error) {

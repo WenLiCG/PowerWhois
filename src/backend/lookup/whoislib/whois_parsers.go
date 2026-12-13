@@ -8,6 +8,7 @@ import (
 	"typonamer/constant"
 	"typonamer/lookup/lookuperror"
 	"typonamer/lookup/lookupinfo"
+	"typonamer/utils"
 
 	"github.com/dromara/carbon/v2"
 	"github.com/duke-git/lancet/v2/strutil"
@@ -39,6 +40,16 @@ func ParseWhoisResponse(response string, domain string, matcher WhoisInfoMatcher
 		strings.Contains(responseContent, "has been reserved by aeDA Regulator") ||
 		strings.Contains(responseContent, "usage restrictions applied to it") {
 		return domainInfo, lookuperror.ErrorReservedDomain
+	}
+
+	if matcher.ReDomainName != nil {
+		for _, match := range matcher.ReDomainName.FindAllStringSubmatch(responseContent, -1) {
+			name, err := utils.TrimDomain(match[1])
+			expected, queryErr := utils.TrimDomain(domain)
+			if err != nil || queryErr != nil || name != expected {
+				return domainInfo, lookuperror.ErrorParseWhoisResponse
+			}
+		}
 	}
 
 	if matcher.ReFree != nil {

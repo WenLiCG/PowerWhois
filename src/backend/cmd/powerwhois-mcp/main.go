@@ -25,6 +25,15 @@ type QueryArgs struct {
 	Retries     int      `json:"retries,omitempty"`
 	Key         string   `json:"idempotencyKey,omitempty" jsonschema:"Reuse for task submission after connection loss"`
 }
+type CreateArgs struct {
+	QueryArgs
+	Name     string `json:"name,omitempty" jsonschema:"Task label, up to 80 characters"`
+	Evidence string `json:"evidence,omitempty" jsonschema:"Raw response retention: all (default), exceptions or none. Omitted evidence cannot be retrieved later."`
+}
+type RetryArgs struct {
+	TaskArgs
+	Key string `json:"idempotencyKey,omitempty" jsonschema:"Reuse the same key after a lost response. Without a key each call creates a new task."`
+}
 type TypoArgs struct {
 	Domain string   `json:"domain"`
 	Types  []string `json:"types" jsonschema:"www, skipLetter, doubleLetter, reverseLetter, insertedLetter, wrongHorizontalKey, wrongVerticalKey, customizedReplace"`
@@ -34,9 +43,10 @@ type TaskArgs struct {
 	ID string `json:"id" jsonschema:"Task UUID returned by create_task"`
 }
 type PageArgs struct {
-	ID     string `json:"id"`
-	Offset int    `json:"offset,omitempty" jsonschema:"Input index cursor, start at zero"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"1 to 1000"`
+	Status *string `json:"status,omitempty" jsonschema:"Optional comma-separated filter: registered, not_found, unknown, timeout, error"`
+	ID     string  `json:"id"`
+	Offset int     `json:"offset,omitempty" jsonschema:"Input index cursor, start at zero"`
+	Limit  int     `json:"limit,omitempty" jsonschema:"1 to 1000"`
 }
 type ListArgs struct {
 	Offset int `json:"offset,omitempty"`
@@ -59,8 +69,10 @@ func newServer(c *client.Client) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "query_domains", Description: "Query up to 100 domains. DNS absence is unknown; not_found is not a registration guarantee."}, func(ctx context.Context, _ *mcp.CallToolRequest, a QueryArgs) (*mcp.CallToolResult, map[string]interface{}, error) {
 		return call(ctx, "POST", "/query", map[string]interface{}{"domains": a.Domains, "mode": a.Mode, "concurrency": a.Concurrency, "timeout": a.Timeout, "retries": a.Retries}, "")
 	})
-	mcp.AddTool(s, &mcp.Tool{Name: "create_task", Description: "Start a durable domain-query batch and return its task ID immediately. Queries continue after disconnection; use idempotencyKey for retry-safe submission."}, func(ctx context.Context, _ *mcp.CallToolRequest, a QueryArgs) (*mcp.CallToolResult, map[string]interface{}, error) {
-		return call(ctx, "POST", "/tasks", map[string]interface{}{"domains": a.Domains, "mode": a.Mode, "concurrency": a.Concurrency, "timeout": a.Timeout, "retries": a.Retries}, a.Key)
+	mcp.AddTool(s, &mcp.Tool{Name: "create_task", Description: "Start a durable domain-query batch and return its task ID immediately. Queries continue after disconnection; use idempotencyKey for retry-safe submission."}, func(ctx context.Context, _ *mcp.CallToolRequest, a CreateArgs) (*mcp.CallToolResult, map[string]interface{}, error) {
+		key := a.Key
+		a.Key = "" // The key travels only in the request header.
+		return call(ctx, "POST", "/tasks", a, key)
 	})
 	mcp.AddTool(s, &mcp.Tool{Name: "generate_typos", Description: "Generate domain typo candidates using the same generator as Web; performs no registration."}, func(ctx context.Context, _ *mcp.CallToolRequest, a TypoArgs) (*mcp.CallToolResult, map[string]interface{}, error) {
 		return call(ctx, "POST", "/typo", a, "")
@@ -71,9 +83,12 @@ func newServer(c *client.Client) *mcp.Server {
 		}
 		return call(ctx, "GET", fmt.Sprintf("/tasks?offset=%d&limit=%d", a.Offset, a.Limit), nil, "")
 	})
-	for _, op := range []string{"get", "pause", "resume", "cancel", "retry"} {
+	mcp.AddTool(s, &mcp.Tool{Name: "retry_task", Description: "Create a task for failed, timeout and unknown results. Reuse idempotencyKey after connection loss. Without it each call creates a new task."}, func(ctx context.Context, _ *mcp.CallToolRequest, a RetryArgs) (*mcp.CallToolResult, map[string]interface{}, error) {
+		return call(ctx, "POST", "/tasks/"+url.PathEscape(a.ID)+"/retry", nil, a.Key)
+	})
+	for _, op := range []string{"get", "pause", "resume", "cancel"} {
 		operation := op
-		mcp.AddTool(s, &mcp.Tool{Name: operation + "_task", Description: map[string]string{"get": "Read task state and counts.", "pause": "Pause a query task; retain all completed results.", "resume": "Resume a paused or failed task; skip committed results.", "cancel": "Cancel a query task; keep partial results. Canceled tasks cannot resume.", "retry": "Create a new task for failed, timeout and unknown results; preserve the original."}[operation]}, func(ctx context.Context, _ *mcp.CallToolRequest, a TaskArgs) (*mcp.CallToolResult, map[string]interface{}, error) {
+		mcp.AddTool(s, &mcp.Tool{Name: operation + "_task", Description: map[string]string{"get": "Read task state and counts.", "pause": "Pause a query task; retain all completed results.", "resume": "Resume a paused or failed task; skip committed results.", "cancel": "Cancel a query task; keep partial results. Canceled tasks cannot resume."}[operation]}, func(ctx context.Context, _ *mcp.CallToolRequest, a TaskArgs) (*mcp.CallToolResult, map[string]interface{}, error) {
 			method, path := "GET", "/tasks/"+url.PathEscape(a.ID)
 			if operation != "get" {
 				method = "POST"
@@ -88,7 +103,11 @@ func newServer(c *client.Client) *mcp.Server {
 			if a.Limit == 0 {
 				a.Limit = 100
 			}
-			return call(ctx, "GET", fmt.Sprintf("/tasks/%s/%s?offset=%d&limit=%d", url.PathEscape(a.ID), operation, a.Offset, a.Limit), nil, "")
+			path := fmt.Sprintf("/tasks/%s/%s?offset=%d&limit=%d", url.PathEscape(a.ID), operation, a.Offset, a.Limit)
+			if a.Status != nil {
+				path += "&status=" + url.QueryEscape(client.ResultStatuses(*a.Status))
+			}
+			return call(ctx, "GET", path, nil, "")
 		})
 	}
 	return s

@@ -4,8 +4,9 @@ import {createPinia,setActivePinia} from 'pinia';
 import {useWebStore} from '../src/stores/webStore.js';
 import {rules} from '../src/boot/rules.js';
 import {buildWebResultsCsv,sanitizeCsvCell} from '../src/utils/exportCsv.js';
-import {formatQueryError,formatDateTime} from '../src/utils/formatError.js';
-import { isPlainDomainInput, normalizeDomainInput } from '../src/utils/domainInput.js';
+import { registrationBlock } from '../src/utils/registration.js';
+import {formatQueryError,formatDateTime,formatLifecycle} from '../src/utils/formatError.js';
+import { isPlainDomainInput, normalizeDomainInput, previewDomains } from '../src/utils/domainInput.js';
 test('duplicate responses never corrupt counts; disconnect and retry remain usable',()=>{
  setActivePinia(createPinia());const s=useWebStore();s.setCheckingDomains(['example.com','example.org'],'webCheck','');
  const r={domain:'example.com',registerStatus:'NotFound',status:'not_found',lookupType:'rdap',queriedAt:'2026-11-03T00:00:00Z',source:'fixture'};
@@ -191,4 +192,60 @@ test('instant and Typo drafts normalize IDNA separators without repairing empty 
     assert.equal(normalizeDomainInput(cleaned), cleaned);
     assert.equal(isPlainDomainInput(cleaned), false);
   }
+});
+
+test('preview treats URLs atomically, rejects ambiguous lines and deduplicates IDNs', () => {
+  const lines = [
+    '\ufeffhttps://Example.COM:8080/path,b.net?q=https://other.org', '',
+    'EXAMPLE.com，例子。中国 xn--fsqu00a.xn--fiqs8s;abc.org',
+    'user@example.com', 'https://me:pass@example.com', 'http:///host.org',
+    '10.0.0.1', 'a.com/path', 'bad..com', 'discard.org,not-a-domain'
+  ];
+  const result = previewDomains(lines.join('\r\n'));
+  assert.deepEqual(result.domains, ['example.com', 'xn--fsqu00a.xn--fiqs8s', 'abc.org']);
+  assert.deepEqual(result.invalid, lines.slice(3).map((raw, i) => ({raw, line: i + 4})));
+});
+
+test('only non-DNS registration candidates can be selected and failed orders need manual review', () => {
+  const row = {isChecked: true, lookupType: 'rdap', status: 'NotFound'};
+  for (const status of ['Free', 'NotFound']) assert.equal(registrationBlock({...row, status}, true), '');
+  for (const status of ['Taken', 'Unknown', 'Error', 'Timeout']) assert.ok(registrationBlock({...row, status}));
+  for (const lookupType of ['dns', 'DNS', '']) assert.ok(registrationBlock({...row, lookupType}));
+  assert.ok(registrationBlock({...row, isChecked: false}));
+  for (const registerStatus of [null, 'success', 'outcome_unknown', 'failed']) {
+    const order = {...row, selectedRegister: true, registerStatus};
+    assert.ok(registrationBlock(order, true));
+    assert.equal(!registrationBlock(order), registerStatus === 'failed');
+  }
+});
+
+test('lookup retry refreshes evidence but keeps the registrar order and its audit ID', () => {
+  setActivePinia(createPinia());
+  const s = useWebStore();
+  s.pendingInputCount = 2;
+  s.pendingQuery = 'webCheck';
+  s.setCheckingDomains(['safe.com'], 'webCheck', '');
+  assert.equal(s.submittedCount, 2);
+  const result = {domain: 'SAFE.COM', registerStatus: 'NotFound', lookupType: 'rdap'};
+  const index = s.byTab;
+  s.updateCheckResult(result);
+  assert.equal(index, s.byTab, 'returning one lookup must not rebuild the row index');
+  const row = s.domains[0];
+  s.setRegisteringDomains([row]);
+  s.updateRegisterResult({domainName: row.domain, registerStatus: 'outcome_unknown', auditId: 'abc'});
+  for (const registerStatus of ['Taken', 'NotFound']) {
+    s.pendingQuery = 'retry';
+    s.setCheckingDomains(['safe.com'], 'webCheck', '');
+    assert.equal(row.registrar, '');
+    assert.deepEqual(row.rawDomainStatus, []);
+    assert.equal(row.auditId, 'abc');
+    s.updateCheckResult({...result, registerStatus, rawDomainStatus: ['pendingX'], registrar: '=Example'});
+    assert.ok(registrationBlock(row));
+  }
+  assert.equal(formatLifecycle(row), '—');
+  assert.equal(formatLifecycle({...row, status: 'Taken'}), '未识别');
+  assert.equal(formatLifecycle({status: 'registered'}), '上游未提供');
+  assert.match(formatQueryError('', 'queue_timeout'), /排队/);
+  assert.doesNotMatch(buildWebResultsCsv([row]), /Registrar|=Example/);
+  assert.match(buildWebResultsCsv([row], false, true), /,Registrar\n.*,'=Example/);
 });

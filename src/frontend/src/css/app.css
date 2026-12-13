@@ -68,11 +68,11 @@ body {
     display: flex; align-items: center; gap: 10px;
 }
 .input-heading, .editor-footnote, .form-action-bar { justify-content: space-between; }
-.input-heading { margin-bottom: 10px; }
+.input-heading { margin-bottom: 10px; flex-wrap: wrap; }
 .section-label, .mode-picker legend, .choice-fieldset legend {
     color: var(--ink); font-size: 16px; font-weight: 680; line-height: 1.45;
 }
-.input-tools { gap: 1px; color: var(--muted); }
+.input-tools { flex-wrap: wrap; gap: 1px; color: var(--muted); }
 .input-tools .q-btn, .choice-toolbar .q-btn { min-height: 34px; padding: 4px 7px; font-size: 13px; }
 .input-tools .q-icon { font-size: 17px; }
 .domain-mono, .domain-textarea textarea, .typo-editor input, .task-title code {
@@ -107,7 +107,7 @@ kbd { padding: 2px 5px; border: 1px solid var(--line); background: #f6f8f5; bord
 .results-placeholder h2, .result-title h2 { font-size: 19px; line-height: 1.4; font-weight: 680; color: var(--ink); margin: 0; }
 .results-placeholder p { margin: 3px 0 0; font-size: 14px; }
 .result-card { margin-top: 22px; overflow: hidden; }
-.result-title { padding: 18px 20px 0; }
+.result-title { padding: 18px 20px 0; flex-wrap: wrap; }
 .result-title > span, .pending-count { font-size: 13px; color: var(--muted); }
 .result-search { min-width: min(210px, 100%); }
 .status-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 14px; }
@@ -120,7 +120,21 @@ kbd { padding: 2px 5px; border: 1px solid var(--line); background: #f6f8f5; bord
 .status-filters button span { font-variant-numeric: tabular-nums; }
 .q-table__top { padding: 14px 20px; }
 .q-table td { padding: 8px 12px; font-variant-numeric: tabular-nums; }
-.q-table .q-btn.domain-mono { font-size: 14px; }
+.q-table .q-btn.domain-mono { font-size: 14px; max-width: 100%; text-align: left; }
+.q-table .domain-mono { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.q-table .q-btn.domain-mono .q-btn__content, .q-table .domain-mono .block { min-width: 0; }
+.q-table .q-badge { font-size: 13px; }
+.q-table .q-btn:not(.domain-mono) .q-btn__content { flex-wrap: nowrap; white-space: nowrap; }
+.draft-notice { border: 1px solid #bdd8ca; border-radius: 8px; background: var(--tint); margin-bottom: 12px; }
+.preview-card { width: 520px; max-width: 94vw; overflow-wrap: anywhere; }
+.preview-card .q-card__actions, .q-dialog .result-detail > .q-card__section:first-child {
+    position: sticky; z-index: 2; background: var(--panel);
+}
+.preview-card .q-card__actions { bottom: 0; }
+.q-dialog .result-detail > .q-card__section:first-child { top: 0; overflow-wrap: anywhere; }
+.q-dialog .result-detail .q-btn, .preview-card .q-btn { min-height: 40px; }
+.q-dialog .result-detail .domain-mono { min-width: 0; flex: 1 1 180px; }
+.q-notifications__list--bottom { padding-bottom: max(env(safe-area-inset-bottom), 8px); }
 .q-table th { position: sticky; top: 0; z-index: 1; color: #385248; background: #f0f4ef; font-weight: 650; padding: 10px 12px; }
 .q-table__middle { max-height: 68vh; scrollbar-color: #84988c transparent; }
 .q-table tbody tr:nth-child(even) { background: #fafbf9; }
@@ -189,6 +203,17 @@ a { color: var(--q-primary); text-underline-offset: 3px; }
     .result-title, .q-table__top { padding-inline: 12px; }
     .result-search { flex: 1 1 100%; }
     .q-table td, .q-table th { padding-inline: 6px; }
+    .workspace .result-card .q-table td, .workspace .result-card .q-table th { padding-inline: 3px; }
+    .q-table .q-btn.domain-mono, .result-card .q-table .q-btn, .status-filters button, .input-tools .q-btn, .choice-toolbar .q-btn { min-height: 40px; }
+    .result-card .q-table td:has(.domain-mono), .result-card .q-table th:has(.q-table__sort-icon):first-child { width: 100%; }
+    .result-card .q-table .q-table__sort-icon { width: 12px; font-size: 12px; }
+    .result-card .q-table__bottom { gap: 6px; padding-inline: 8px; }
+    .result-card .q-table__bottom-item { margin-right: 5px; }
+    .result-card .q-table .q-checkbox { min-width: 36px; }
+    .q-dialog .result-detail > .q-card__section:first-child { padding-inline: 12px; }
+    .q-dialog .result-detail .domain-mono { flex-basis: 100%; font-size: 14px; }
+    .q-dialog .result-detail > .q-card__section:first-child .q-badge { margin-left: 0; }
+    .q-notifications__list--bottom { padding-bottom: max(env(safe-area-inset-bottom), 3rem); }
     .q-table .domain-mono { white-space: normal; overflow-wrap: anywhere; text-align: left; }
     .workspace-footer { gap: 6px; font-size: 12px; }
 }

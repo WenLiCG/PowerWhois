@@ -3,12 +3,15 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"github.com/gofiber/fiber/v2"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +77,11 @@ func TestQueryAPIAndTasks(t *testing.T) {
 	}
 	if code, _ := request("GET", "/api/admin/setting", nil, true, ""); code != 401 {
 		t.Fatalf("query token elevated %d", code)
+	}
+	for _, arg := range []string{"name", "evidence"} {
+		if code, _ := request("POST", "/api/v1/query", map[string]any{"domains": []string{"example.org"}, arg: ""}, true, ""); code != 400 {
+			t.Fatal("task field accepted on synchronous endpoint", arg)
+		}
 	}
 	req := jobs.Request{Domains: []string{"example.com", "example.org"}, Mode: "dns"}
 	code, raw := request("POST", "/api/v1/query", req, true, "")
@@ -203,4 +211,162 @@ func TestLegacyCSVExportAcrossPages(t *testing.T) {
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
 		t.Fatalf("temporary download left behind: %v, %v", files, err)
 	}
+}
+
+func TestTaskFilteringMergeAndIntegrity(t *testing.T) {
+	r := testutil.Redis(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	scheduler.Init(ctx, r)
+	store := scheduler.Tasks
+	token := strings.Repeat("t", 32)
+	t.Setenv("POWERWHOIS_QUERY_TOKEN", token)
+	app := fiber.New()
+	app.Route("/api", ApiRoute)
+	request := func(method, path, key string, want int) (http.Header, []byte) {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1/tasks/"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		resp, err := app.Test(req, 5000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want {
+			t.Fatalf("%s: code %d want %d, %v %.200s", path, resp.StatusCode, want, err, body)
+		}
+		return resp.Header, body
+	}
+	complete := func(task jobs.Task, states []string) string {
+		t.Helper()
+		base := store.Prefix + "task:" + task.ID + ":"
+		domains, err := r.LRange(ctx, base+"input", 0, -1).Result()
+		if err != nil || len(domains) != len(states) {
+			t.Fatal(err, len(domains), len(states))
+		}
+		pipe := r.Pipeline()
+		for i, d := range domains {
+			raw, _ := json.Marshal(lookupinfo.QueryResult{Order: i, Domain: d, Status: states[i], Registrar: " =unsafe, Inc.", QueriedAt: "2026-12-03T00:00:00Z", QueryError: "first\nsecond"})
+			pipe.HSet(ctx, base+"results", i, raw)
+			pipe.HIncrBy(ctx, base+"counts", states[i], 1)
+		}
+		task.State = "completed"
+		data, _ := json.Marshal(task)
+		pipe.Set(ctx, base+"meta", data, 0)
+		pipe.ZRem(ctx, store.Prefix+"queued", task.ID)
+		if _, err = pipe.Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return base
+	}
+	var names, states []string
+	for i := 0; i < 1771; i++ {
+		names = append(names, fmt.Sprintf("domain%d.com", i))
+		switch {
+		case i < 1000:
+			states = append(states, "registered")
+		case i == 1000 || i == 1770:
+			states = append(states, "timeout")
+		default:
+			states = append(states, "not_found")
+		}
+	}
+	parent, _, err := store.Create(ctx, jobs.Request{Domains: names, Evidence: "exceptions", Name: "  audit  "}, "original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := complete(parent, states)
+	h, _ := request("GET", parent.ID, "", 200)
+	if !strings.Contains(h.Get("X-Task-Features"), "retry-idempotency") {
+		t.Fatal("missing advertised features")
+	}
+	for _, filter := range []string{"", "bad", "unknown,,timeout"} {
+		request("GET", parent.ID+"/results?status="+filter, "", 400)
+	}
+	_, body := request("GET", parent.ID+"/results?status=not_found,%20not_found&limit=1000", "", 200)
+	var page jobs.Page
+	if err = json.Unmarshal(body, &page); err != nil || len(page.Items) != 0 || page.NextOffset != 1000 || page.MatchedTotal == nil || *page.MatchedTotal != 769 || len(page.Statuses) != 1 {
+		t.Fatal(err, page)
+	}
+	registrarPath := parent.ID + "/export?format=csv&limit=1&status=registered"
+	h, plain := request("GET", registrarPath, "", 200)
+	plainRows, e := csv.NewReader(bytes.NewReader(plain)).ReadAll()
+	if e != nil || len(plainRows) != 2 || slices.Contains(plainRows[0], "Registrar") || h.Get("X-Include-Registrar") != "" {
+		t.Fatal("standard export changed", e)
+	}
+	_, off := request("GET", registrarPath+"&includeRegistrar=false", "", 200)
+	if !bytes.Equal(plain, off) {
+		t.Fatal("explicitly disabled registrar changed CSV")
+	}
+	h, extra := request("GET", registrarPath+"&includeRegistrar=true", "", 200)
+	enhanced, e := csv.NewReader(bytes.NewReader(extra)).ReadAll()
+	if e != nil || len(enhanced) != 2 || !slices.Equal(enhanced[0], append(plainRows[0], "Registrar")) || !slices.Equal(enhanced[1], append(plainRows[1], "' =unsafe, Inc.")) || h.Get("X-Include-Registrar") != "true" || h.Get("X-Result-Statuses") != "registered" {
+		t.Fatal("invalid enhanced CSV", e, enhanced, h)
+	}
+	request("GET", registrarPath+"&includeRegistrar=yes", "", 400)
+	request("GET", registrarPath+"&includeRegistrar=true&retryTaskId="+parent.ID, "", 400)
+	request("GET", parent.ID+"/export?format=json&includeRegistrar=true", "", 400)
+	h, body = request("GET", parent.ID+"/export?format=csv&status=unknown", "", 200)
+	emptyRows, err := csv.NewReader(bytes.NewReader(body)).ReadAll()
+	if err != nil || len(emptyRows) != 1 || h.Get("X-Result-Count") != "0" || h.Get("X-Matched-Total") != "0" || h.Get("X-Next-Offset") != "1000" {
+		t.Fatal("empty CSV page must carry header and progress", len(emptyRows), h, err)
+	}
+	h, body = request("GET", parent.ID+"/export?format=csv&status=not_found&offset=1000&limit=1000", "", 200)
+	rows, err := csv.NewReader(bytes.NewReader(body)).ReadAll()
+	if err != nil || len(rows) != 770 || h.Get("X-Result-Statuses") != "not_found" || h.Get("X-Matched-Total") != "769" || h.Get("X-Next-Offset") != "-1" || h.Get("X-Export-Verified") != "page" {
+		t.Fatal(err, len(rows), h)
+	}
+	_, body = request("POST", parent.ID+"/retry", "attempt", 200)
+	var child jobs.Task
+	if err = json.Unmarshal(body, &child); err != nil || child.ParentTaskID != parent.ID || child.Total != 2 || child.Evidence != "exceptions" {
+		t.Fatal(child, err)
+	}
+	_, body = request("POST", parent.ID+"/retry", "attempt", 200)
+	var replay jobs.Task
+	if err = json.Unmarshal(body, &replay); err != nil || replay.ID != child.ID {
+		t.Fatal("retry duplicated", err)
+	}
+	request("POST", child.ID+"/retry", "attempt", 409)
+	request("POST", parent.ID+"/retry", "original", 409)
+	merge := parent.ID + "/export?format=csv&limit=1000&retryTaskId=" + child.ID
+	request("GET", merge, "", 409)
+	childBase := complete(child, []string{"registered", "timeout"})
+	request("GET", merge+"&status=timeout", "", 400)
+	h, _ = request("GET", merge, "", 200)
+	if h.Get("X-Next-Offset") != "1000" || h.Get("X-Next-Child-Offset") != "0" {
+		t.Fatal(h)
+	}
+	h, body = request("GET", merge+"&offset=1000&childOffset=0", "", 200)
+	rows, err = csv.NewReader(bytes.NewReader(body)).ReadAll()
+	if err != nil || len(rows) != 772 || h.Get("X-Replaced-Count") != "2" || h.Get("X-Remaining-Errors") != "1" || h.Get("X-Next-Child-Offset") != "2" || h.Get("X-Next-Offset") != "-1" {
+		t.Fatal(err, len(rows), h)
+	}
+	n := len(rows[0])
+	domain := slices.Index(rows[0], "Domain")
+	if domain < 0 || rows[1][domain] != names[1000] || rows[1][n-3] != "timeout" || rows[1][n-2] != child.ID || rows[2][n-2] != parent.ID || rows[771][domain] != names[1770] {
+		t.Fatal("wrong parent order or provenance")
+	}
+	if err := r.LSet(ctx, childBase+"input", 0, "other.com").Err(); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", merge+"&offset=1000&childOffset=0", "", 409)
+	if err = r.HDel(ctx, base+"results", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"csv", "json"} {
+		h, body = request("GET", parent.ID+"/export?format="+format, "", 409)
+		if h.Get("X-Export-Consistency") == "complete" || !bytes.Contains(body, []byte("task_inconsistent")) {
+			t.Fatal(h, string(body))
+		}
+	}
+	request("GET", parent.ID+"/results/1", "", 200)
+	request("GET", parent.ID+"/results/0", "", 409)
+	if err = r.HSet(ctx, base+"results", "0", r.HGet(ctx, base+"results", "1").Val()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", parent.ID+"/export?format=csv", "", 409)
 }

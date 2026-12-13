@@ -4,6 +4,9 @@ import "errors"
 
 var (
 	ErrorReservedDomain           = errors.New("domain reserved by registry")
+	ErrorQueueTimeout             = errors.New("local lookup queue timeout")
+	ErrorRetryBudget              = errors.New("retry budget exhausted")
+	ErrorUpstreamUnavailable      = errors.New("customize api server response error: HTTP 503")
 	ErrorRateLimited              = errors.New("registry rate limited")
 	ErrorInvalidDomainName        = errors.New("invalid domain name")
 	ErrorWhoisTimeout             = errors.New("whois query timeout")

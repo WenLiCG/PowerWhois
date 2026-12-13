@@ -11,10 +11,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"typonamer/config"
+	"typonamer/log"
 	"typonamer/lookup/lookuper"
 	"typonamer/lookup/lookupinfo"
 	"typonamer/utils"
@@ -26,6 +28,9 @@ var ErrNoRetryResults = errors.New("no failed or unknown results to retry")
 var ErrResultTooLarge = errors.New("stored result exceeds safe response size; use summary results")
 var ErrInvalidRequest = errors.New("invalid task request")
 
+var ErrInconsistent = errors.New("task data inconsistent; check Redis and a matching backup")
+var ErrControlUnconfirmed = errors.New("task state unconfirmed; refresh the task before continuing")
+
 type Request struct {
 	parentID    string
 	Domains     []string `json:"domains"`
@@ -33,21 +38,26 @@ type Request struct {
 	Concurrency int      `json:"concurrency"`
 	Timeout     int      `json:"timeout"`
 	Retries     int      `json:"retries"`
+	Name        string   `json:"name,omitempty"`
+	Evidence    string   `json:"evidence,omitempty"`
 }
 type Task struct {
-	ParentTaskID string         `json:"parentTaskId,omitempty"`
-	ID           string         `json:"id"`
-	State        string         `json:"state"`
-	Mode         string         `json:"mode"`
-	Total        int            `json:"total"`
-	Completed    int            `json:"completed"`
-	Counts       map[string]int `json:"counts"`
-	Concurrency  int            `json:"concurrency"`
-	Timeout      int            `json:"timeout"`
-	Retries      int            `json:"retries"`
-	CreatedAt    string         `json:"createdAt"`
-	UpdatedAt    string         `json:"updatedAt"`
-	Error        string         `json:"error,omitempty"`
+	Name                 string         `json:"name,omitempty"`
+	Evidence             string         `json:"evidence"`
+	EffectiveConcurrency int            `json:"effectiveConcurrency,omitempty"`
+	ParentTaskID         string         `json:"parentTaskId,omitempty"`
+	ID                   string         `json:"id"`
+	State                string         `json:"state"`
+	Mode                 string         `json:"mode"`
+	Total                int            `json:"total"`
+	Completed            int            `json:"completed"`
+	Counts               map[string]int `json:"counts"`
+	Concurrency          int            `json:"concurrency"`
+	Timeout              int            `json:"timeout"`
+	Retries              int            `json:"retries"`
+	CreatedAt            string         `json:"createdAt"`
+	UpdatedAt            string         `json:"updatedAt"`
+	Error                string         `json:"error,omitempty"`
 }
 
 func (t *Task) setState(state string) {
@@ -56,10 +66,12 @@ func (t *Task) setState(state string) {
 }
 
 type Page struct {
-	Items      []lookupinfo.QueryResult `json:"items"`
-	Offset     int                      `json:"offset"`
-	NextOffset int                      `json:"nextOffset"`
-	Total      int                      `json:"total"`
+	Statuses     []string                 `json:"statuses,omitempty"`
+	MatchedTotal *int                     `json:"matchedTotal,omitempty"`
+	Items        []lookupinfo.QueryResult `json:"items"`
+	Offset       int                      `json:"offset"`
+	NextOffset   int                      `json:"nextOffset"`
+	Total        int                      `json:"total"`
 }
 type QueryFunc func(context.Context, string, string, int, int) lookupinfo.QueryResult
 
@@ -83,6 +95,17 @@ func (s *Store) key(id, part string) string { return s.Prefix + "task:" + id + "
 func Normalize(r Request) (Request, error) {
 	if len(r.Domains) == 0 || len(r.Domains) > 1000000 {
 		return r, fmt.Errorf("domains must contain 1..1000000 names")
+	}
+	r.Name = strings.TrimSpace(r.Name)
+	if utf8.RuneCountInString(r.Name) > 80 {
+		return r, errors.New("task name exceeds 80 characters")
+	}
+	switch r.Evidence {
+	case "", "all":
+		r.Evidence = "" // Preserve the exact JSON hashed by pre-policy clients.
+	case "exceptions", "none":
+	default:
+		return r, errors.New("evidence must be all, exceptions, or none")
 	}
 	if r.Mode == "" {
 		r.Mode = "whoisQuery"
@@ -129,36 +152,63 @@ func Normalize(r Request) (Request, error) {
 	return r, nil
 }
 
+// A retry key identifies the operation and parent, never a mutable snapshot of its failures.
+func retryFingerprint(parent string) string {
+	sum := sha256.Sum256([]byte("retry:" + parent))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Store) replay(ctx context.Context, key, fingerprint string) (Task, bool, error) {
+	if key == "" {
+		return Task{}, false, nil
+	}
+	if len(key) > 128 {
+		return Task{}, false, fmt.Errorf("%w: idempotency key exceeds 128 bytes", ErrInvalidRequest)
+	}
+	old, err := s.Redis.Get(ctx, s.Prefix+"idem:"+key).Result()
+	if err == redis.Nil {
+		return Task{}, false, nil
+	}
+	if err != nil {
+		return Task{}, false, err
+	}
+	sum, id, ok := strings.Cut(old, ":")
+	if !ok || sum != fingerprint {
+		return Task{}, false, ErrConflict
+	}
+	t, err := s.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		err = ErrInconsistent
+	}
+	return t, true, err
+}
+
 func (s *Store) Create(ctx context.Context, r Request, idempotency string) (Task, bool, error) {
 	r, err := Normalize(r)
 	if err != nil {
 		return Task{}, false, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	if len(idempotency) > 128 {
-		return Task{}, false, fmt.Errorf("%w: idempotency key exceeds 128 bytes", ErrInvalidRequest)
+	fingerprint := ""
+	if idempotency != "" {
+		if r.parentID != "" {
+			fingerprint = retryFingerprint(r.parentID)
+		} else {
+			raw, _ := json.Marshal(r)
+			sum := sha256.Sum256(raw)
+			fingerprint = hex.EncodeToString(sum[:])
+		}
 	}
-	raw, _ := json.Marshal(r)
-	sum := sha256.Sum256(raw)
-	fingerprint := hex.EncodeToString(sum[:])
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	idemKey := s.Prefix + "idem:" + idempotency
-	if idempotency != "" {
-		old, e := s.Redis.Get(ctx, idemKey).Result()
-		if e != nil && e != redis.Nil {
-			return Task{}, false, e
-		}
-		if e == nil {
-			parts := strings.SplitN(old, ":", 2)
-			if len(parts) != 2 || parts[0] != fingerprint {
-				return Task{}, false, ErrConflict
-			}
-			t, e := s.Get(ctx, parts[1])
-			return t, true, e
-		}
+	if t, reused, err := s.replay(ctx, idempotency, fingerprint); reused || err != nil {
+		return t, reused, err
 	}
+	idemKey := s.Prefix + "idem:" + idempotency
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	t := Task{ID: uuid.NewString(), ParentTaskID: r.parentID, State: "queued", Mode: r.Mode, Total: len(r.Domains), Concurrency: r.Concurrency, Timeout: r.Timeout, Retries: r.Retries, CreatedAt: now, UpdatedAt: now, Counts: map[string]int{}}
+	t := Task{Name: r.Name, Evidence: r.Evidence, ID: uuid.NewString(), ParentTaskID: r.parentID, State: "queued", Mode: r.Mode, Total: len(r.Domains), Concurrency: r.Concurrency, Timeout: r.Timeout, Retries: r.Retries, CreatedAt: now, UpdatedAt: now, Counts: map[string]int{}}
+	if t.Evidence == "" {
+		t.Evidence = "all"
+	}
 	data, _ := json.Marshal(t)
 	inputKey := s.key(t.ID, "input")
 	published := false
@@ -189,40 +239,74 @@ func (s *Store) Create(ctx context.Context, r Request, idempotency string) (Task
 	return t, false, err
 }
 
-func (s *Store) Get(ctx context.Context, id string) (Task, error) {
+func decodeTask(id string, data []byte, counts map[string]string) (Task, error) {
 	var t Task
-	data, err := s.Redis.Get(ctx, s.key(id, "meta")).Bytes()
-	if err == redis.Nil {
-		return t, ErrNotFound
-	}
-	if err != nil {
+	if err := json.Unmarshal(data, &t); err != nil {
 		return t, err
 	}
-	if err = json.Unmarshal(data, &t); err != nil {
-		return t, err
+	if t.ID != id || t.Total <= 0 || t.Total > 1000000 {
+		return t, ErrInconsistent
 	}
-	counts, err := s.Redis.HGetAll(ctx, s.key(id, "counts")).Result()
-	if err != nil {
-		return t, err
+	if t.Evidence == "" {
+		t.Evidence = "all"
 	}
-	t.Counts = map[string]int{}
+	t.Counts = make(map[string]int, len(counts))
+	t.Completed = 0
 	for k, v := range counts {
-		n, e := strconv.Atoi(v)
-		if e != nil {
-			return t, e
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 1000000 || !ValidStatus(k) {
+			return t, ErrInconsistent
 		}
 		t.Counts[k] = n
 		t.Completed += n
 	}
 	return t, nil
 }
-func (s *Store) List(ctx context.Context, offset, limit int) ([]Task, error) {
-	ids, err := s.Redis.LRange(ctx, s.Prefix+"tasks", int64(offset), int64(offset+limit-1)).Result()
-	if err != nil {
-		return nil, err
+
+func (s *Store) Get(ctx context.Context, id string) (Task, error) {
+	data, err := s.Redis.Get(ctx, s.key(id, "meta")).Bytes()
+	if err == redis.Nil {
+		return Task{}, ErrNotFound
 	}
-	if len(ids) == 0 {
-		return []Task{}, nil
+	if err != nil {
+		return Task{}, err
+	}
+	counts, err := s.Redis.HGetAll(ctx, s.key(id, "counts")).Result()
+	if err != nil {
+		return Task{}, err
+	}
+	return decodeTask(id, data, counts)
+}
+
+type TaskWarning struct {
+	ID   string `json:"id"`
+	Code string `json:"code"`
+}
+
+type TaskPage struct {
+	Items      []Task        `json:"items"`
+	Offset     int           `json:"offset"`
+	NextOffset int           `json:"nextOffset"`
+	Warnings   []TaskWarning `json:"warnings,omitempty"`
+}
+
+func (s *Store) List(ctx context.Context, offset, limit int) ([]Task, error) {
+	p, err := s.ListPage(ctx, offset, limit)
+	return p.Items, err
+}
+
+func (s *Store) ListPage(ctx context.Context, offset, limit int) (TaskPage, error) {
+	p := TaskPage{Items: []Task{}, Offset: offset, NextOffset: -1}
+	if offset < 0 || limit < 1 || limit > 1000 || offset+limit < offset {
+		return p, ErrInvalidRequest
+	}
+	ids, err := s.Redis.LRange(ctx, s.Prefix+"tasks", int64(offset), int64(offset+limit)).Result()
+	if err != nil || len(ids) == 0 {
+		return p, err
+	}
+	if len(ids) > limit {
+		ids = ids[:limit]
+		p.NextOffset = offset + limit // consumed history IDs include missing records
 	}
 	pipe := s.Redis.Pipeline()
 	metas := make([]*redis.StringCmd, len(ids))
@@ -232,101 +316,26 @@ func (s *Store) List(ctx context.Context, offset, limit int) ([]Task, error) {
 		counts[i] = pipe.HGetAll(ctx, s.key(id, "counts"))
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		return nil, err
-	}
-	out := make([]Task, 0, len(ids))
-	for i := range ids {
-		var t Task
-		data, e := metas[i].Bytes()
-		if e == redis.Nil {
-			return nil, ErrNotFound
-		}
-		if e != nil {
-			return nil, e
-		}
-		if e = json.Unmarshal(data, &t); e != nil {
-			return nil, e
-		}
-		rawCounts, e := counts[i].Result()
-		if e != nil {
-			return nil, e
-		}
-		t.Counts = map[string]int{}
-		for k, v := range rawCounts {
-			n, convErr := strconv.Atoi(v)
-			if convErr != nil {
-				return nil, convErr
-			}
-			t.Counts[k] = n
-			t.Completed += n
-		}
-		out = append(out, t)
-	}
-	return out, nil
-}
-
-// Results advances by input index and also bounds each page by encoded bytes.
-func (s *Store) Results(ctx context.Context, id string, offset, limit int, includeRaw ...bool) (Page, error) {
-	t, err := s.Get(ctx, id)
-	p := Page{Items: []lookupinfo.QueryResult{}, Offset: offset, NextOffset: -1, Total: t.Total}
-	if err != nil {
 		return p, err
 	}
-	if offset >= t.Total {
-		return p, nil
-	}
-	end := offset + min(limit, t.Total-offset)
-	const pageBudget = 8 * 1024 * 1024
-	const recordLimit = 16 * 1024 * 1024
-	summary := len(includeRaw) > 0 && !includeRaw[0]
-	maxRaw := recordLimit
-	if summary {
-		// A legacy record can exceed the raw limit and still have a small summary.
-		maxRaw = 0
-	}
-	used := 1024
-	for base := offset; base < end; {
-		vals, e := s.Redis.Eval(ctx, resultChunk, []string{s.key(id, "results")}, base, min(base+100, end), pageBudget, maxRaw).Slice()
-		if e != nil {
-			return p, e
+	for i, id := range ids {
+		rawCounts, err := counts[i].Result()
+		if err != nil {
+			return p, err
 		}
-		for i, rawVal := range vals {
-			if rawVal == nil {
-				continue
-			}
-			strVal, ok := rawVal.(string)
-			if !ok {
-				// The script returned the size in place of an oversized raw record.
-				if len(p.Items) == 0 {
-					return p, ErrResultTooLarge
-				}
-				p.NextOffset = base + i
-				return p, nil
-			}
-			data := []byte(strVal)
-			var r lookupinfo.QueryResult
-			if e = json.Unmarshal(data, &r); e != nil {
-				return p, e
-			}
-			if summary {
-				r.RawResponseAvailable = r.RawResponse != ""
-				r.RawResponse = ""
-				data, _ = json.Marshal(r)
-			}
-			if used+len(data) > pageBudget && len(p.Items) > 0 {
-				p.NextOffset = base + i
-				return p, nil
-			}
-			if len(data) > recordLimit {
-				return p, ErrResultTooLarge
-			}
-			p.Items = append(p.Items, r)
-			used += len(data)
+		data, err := metas[i].Bytes()
+		if err == redis.Nil {
+			p.Warnings = append(p.Warnings, TaskWarning{id, "missing_meta"})
+			continue
 		}
-		base += len(vals)
-	}
-	if end < t.Total {
-		p.NextOffset = end
+		if err != nil {
+			return p, err
+		}
+		t, err := decodeTask(id, data, rawCounts)
+		if err != nil {
+			return p, fmt.Errorf("task %s: %w", id, err)
+		}
+		p.Items = append(p.Items, t)
 	}
 	return p, nil
 }
@@ -339,9 +348,15 @@ func (s *Store) Control(ctx context.Context, id, action string) (Task, error) {
 	if err != nil {
 		return t, err
 	}
+	stopActive := func() {
+		if s.activeID == id && s.cancel != nil {
+			s.cancel()
+		}
+	}
 	switch action {
 	case "pause":
 		if t.State == "paused" {
+			stopActive()
 			return t, nil
 		}
 		if t.State != "running" && t.State != "queued" {
@@ -359,6 +374,7 @@ func (s *Store) Control(ctx context.Context, id, action string) (Task, error) {
 		t.Error = ""
 	case "cancel":
 		if t.State == "canceled" {
+			stopActive()
 			return t, nil
 		}
 		if t.State == "completed" {
@@ -369,11 +385,20 @@ func (s *Store) Control(ctx context.Context, id, action string) (Task, error) {
 		return t, fmt.Errorf("unknown task action")
 	}
 	if err = s.save(ctx, t); err != nil {
-		return t, err
+		// Lost reply: the write may have taken effect. Do not let an unconfirmed stop keep dispatching.
+		check, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		stored, readErr := s.Get(check, id)
+		if readErr != nil {
+			stopActive()
+			return Task{}, ErrControlUnconfirmed
+		}
+		if stored.State != t.State {
+			return stored, err
+		}
+		t = stored
 	}
-	if s.activeID == id && s.cancel != nil {
-		s.cancel()
-	}
+	stopActive()
 	return t, nil
 }
 func (s *Store) save(ctx context.Context, t Task) error {
@@ -384,11 +409,21 @@ func (s *Store) save(ctx context.Context, t Task) error {
 		return err
 	}
 	created, _ := time.Parse(time.RFC3339Nano, t.CreatedAt)
-	err = s.Redis.Eval(ctx, saveScript, []string{s.Prefix + "worker", s.key(t.ID, "meta"), s.Prefix + "queued"}, s.owner, data, t.State, t.ID, created.UnixMilli()).Err()
+	n, err := s.Redis.Eval(ctx, saveScript, []string{s.Prefix + "worker", s.key(t.ID, "meta"), s.Prefix + "queued"}, s.owner, data, t.State, t.ID, created.UnixMilli()).Int()
+	if err == nil && n < 0 {
+		return ErrNotFound
+	}
 	return err
 }
 
-func (s *Store) RetryFailed(ctx context.Context, id string) (Task, error) {
+func (s *Store) RetryFailed(ctx context.Context, id string, keys ...string) (Task, error) {
+	var key string
+	if len(keys) > 0 {
+		key = keys[0]
+	}
+	if replay, reused, err := s.replay(ctx, key, retryFingerprint(id)); reused || err != nil {
+		return replay, err
+	}
 	t, err := s.Get(ctx, id)
 	if err != nil {
 		return t, err
@@ -403,7 +438,7 @@ func (s *Store) RetryFailed(ctx context.Context, id string) (Task, error) {
 			return t, e
 		}
 		for _, r := range page.Items {
-			if r.Status == "error" || r.Status == "timeout" || r.Status == "unknown" {
+			if Retryable(r.Status) {
 				domains = append(domains, r.Domain)
 			}
 		}
@@ -413,7 +448,7 @@ func (s *Store) RetryFailed(ctx context.Context, id string) (Task, error) {
 		return t, ErrNoRetryResults
 	}
 	concurrency := min(t.Concurrency, config.GetConfig().BulkCheckConcurrencyLimit)
-	task, _, err := s.Create(ctx, Request{parentID: id, Domains: domains, Mode: t.Mode, Concurrency: concurrency, Timeout: t.Timeout, Retries: t.Retries}, "")
+	task, _, err := s.Create(ctx, Request{parentID: id, Domains: domains, Mode: t.Mode, Concurrency: concurrency, Timeout: t.Timeout, Retries: t.Retries, Evidence: t.Evidence}, key)
 	return task, err
 }
 
@@ -460,15 +495,17 @@ func (s *Store) Run(ctx context.Context) error {
 	}
 	for _, id := range ids {
 		t, e := s.Get(ctx, id)
+		if e == nil {
+			if t.State == "running" {
+				t.setState("queued")
+			}
+			// Reconcile the queue from durable metadata after an interrupted state write.
+			e = s.save(ctx, t)
+		}
 		if e != nil {
-			return e
-		}
-		if t.State == "running" {
-			t.setState("queued")
-		}
-		// Reconcile the queue from durable metadata after an interrupted state write.
-		if e = s.save(ctx, t); e != nil {
-			return e
+			if err := s.isolateMissing(ctx, id, e); err != nil {
+				return err
+			}
 		}
 	}
 	close(s.Ready)
@@ -489,19 +526,29 @@ func (s *Store) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for i := len(ids) - 1; i >= 0; i-- {
-			t, e := s.Get(ctx, ids[i])
-			if e != nil {
-				return e
-			}
-			if t.State == "queued" {
-				if e = s.runTask(ctx, t.ID); e != nil {
+		if len(ids) > 0 {
+			if err := s.runTask(ctx, ids[0]); err != nil {
+				if e := s.isolateMissing(ctx, ids[0], err); e != nil {
 					return e
 				}
-				break
 			}
 		}
 	}
+}
+
+// Keep the history entry and evidence for repair. Never dequeue on a transient read error.
+func (s *Store) isolateMissing(ctx context.Context, id string, err error) error {
+	if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	n, e := s.Redis.Eval(ctx, writeGuard+`
+if redis.call('EXISTS',KEYS[2])==1 then return 0 end
+redis.call('ZREM',KEYS[3],ARGV[2])
+return 1`, []string{s.Prefix + "worker", s.key(id, "meta"), s.Prefix + "queued"}, s.owner, id).Int()
+	if e == nil && n == 1 {
+		log.Warnf("Missing task metadata for %s; skipping until backup is repaired", id)
+	}
+	return e
 }
 
 func (s *Store) runTask(parent context.Context, id string) error {
@@ -512,14 +559,22 @@ func (s *Store) runTask(parent context.Context, id string) error {
 		return err
 	}
 	if t.State != "queued" {
-		s.mu.Unlock()
-		return nil
+		defer s.mu.Unlock()
+		return s.save(parent, t) // reconcile a stale queue entry
 	}
 	// A partial restore can shift input indices or leave results without their counts.
 	pipe := s.Redis.Pipeline()
 	inputLength := pipe.LLen(parent, s.key(id, "input"))
 	resultCount := pipe.HLen(parent, s.key(id, "results"))
-	if _, err = pipe.Exec(parent); err != nil || inputLength.Val() != int64(t.Total) || resultCount.Val() != int64(t.Completed) || t.Completed > t.Total {
+	if _, err = pipe.Exec(parent); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	t.EffectiveConcurrency = min(t.Concurrency, config.GetConfig().BulkCheckConcurrencyLimit, t.Total)
+	if t.EffectiveConcurrency < 1 || t.Concurrency > 256 || (t.Evidence != "all" && t.Evidence != "none" && t.Evidence != "exceptions") {
+		t.setState("failed")
+		t.Error = "invalid stored concurrency or evidence policy; check task configuration"
+	} else if inputLength.Val() != int64(t.Total) || resultCount.Val() != int64(t.Completed) || t.Completed > t.Total {
 		t.setState("failed")
 		t.Error = "cannot verify task inputs and result counts; check Redis and the backup before resuming"
 	} else {
@@ -548,7 +603,7 @@ func (s *Store) runTask(parent context.Context, id string) error {
 		}
 		cancel()
 	}
-	for i := 0; i < t.Concurrency; i++ {
+	for i := 0; i < t.EffectiveConcurrency; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -558,6 +613,11 @@ func (s *Store) runTask(parent context.Context, id string) error {
 				}
 				r := s.Query(ctx, v.domain, t.Mode, t.Timeout, t.Retries)
 				r.Order = v.index
+				if r.RawResponse != "" && (t.Evidence == "none" || t.Evidence == "exceptions" && r.Status == "registered") {
+					r.RawResponse = ""
+					r.RawResponseAvailable = false
+					r.RawResponseOmitted = true
+				}
 				if ctx.Err() != nil {
 					return
 				}
@@ -569,7 +629,7 @@ func (s *Store) runTask(parent context.Context, id string) error {
 				s.mu.Lock()
 				if ctx.Err() == nil {
 					// Result + count are one atomic commit, fenced by the worker lease. Inputs are never removed.
-					_, e = s.Redis.Eval(ctx, resultScript, []string{s.Prefix + "worker", s.key(id, "results"), s.key(id, "counts")}, s.owner, v.index, data, r.Status).Result()
+					_, e = s.Redis.Eval(ctx, resultScript, []string{s.Prefix + "worker", s.key(id, "results"), s.key(id, "counts"), s.key(id, "meta")}, s.owner, v.index, data, r.Status).Result()
 				}
 				s.mu.Unlock()
 				if e != nil {
@@ -583,7 +643,9 @@ feed:
 	for offset := 0; offset < t.Total; offset += 1000 {
 		names, e := s.Redis.LRange(ctx, s.key(id, "input"), int64(offset), int64(min(offset+999, t.Total-1))).Result()
 		if e != nil {
-			fail(e)
+			if ctx.Err() == nil {
+				fail(e)
+			}
 			break
 		}
 		fields := make([]string, len(names))
@@ -597,7 +659,9 @@ feed:
 		}
 		_, e = pipe.Exec(ctx)
 		if e != nil {
-			fail(e)
+			if ctx.Err() == nil {
+				fail(e)
+			}
 			break
 		}
 		for i, d := range names {
@@ -627,8 +691,14 @@ feed:
 	if t.State != "running" {
 		return nil
 	}
+	// A control whose state could not be confirmed stopped dispatch. Re-read before rescheduling.
+	if ctx.Err() != nil && len(failures) == 0 {
+		t.setState("queued")
+		return s.save(parent, t)
+	}
 	select {
 	case err = <-failures:
+		log.Errorf("Task %s failed during result storage or dispatch (%T): %v", id, err, err)
 		t.setState("failed")
 		t.Error = "task storage or worker failed; completed results retained"
 	default:

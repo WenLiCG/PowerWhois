@@ -1,4 +1,27 @@
-export function formatQueryError(message) {
+const lifecycleLabels = {
+    Active: "正常", Hold: "暂停解析", Inactive: "未激活", Expired: "已过期", PendingDelete: "待删除", RedemptionPeriod: "赎回期"
+};
+
+export function formatLifecycle(row) {
+    if (row.status !== "registered" && row.status !== "Taken") return "—";
+    return lifecycleLabels[row.domainStatus] || (row.rawDomainStatus?.length ? "未识别" : "上游未提供");
+}
+
+const queryErrors = {
+    no_delegation: "DNS 无委派记录，请用 WHOIS 或 RDAP 核实注册状态",
+    queue_timeout: "本地排队超时，未发出本次请求。请降低并发或延长时限",
+    upstream_timeout: "等待上游响应超时，请稍后重查",
+    retry_budget_exhausted: "单域名剩余时限不足以完成重试，请延长时限",
+    rate_limited: "上游限制了请求频率，请稍后重查",
+    upstream_unavailable: "上游服务暂不可用，请稍后重查",
+    unsupported_tld: "暂不支持该后缀的 WHOIS 或 RDAP 查询",
+    parse_failed: "无法解析注册局响应，请查看原文",
+    reserved: "注册局保留域名",
+    proxy_failed: "代理连接失败，请在系统设置中测试连接"
+};
+
+export function formatQueryError(message, code) {
+    if (Object.hasOwn(queryErrors, code)) return queryErrors[code];
     if (!message || typeof message !== "string") return "";
     const trimmed = message.trim();
     const lower = trimmed.toLowerCase();

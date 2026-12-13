@@ -124,7 +124,7 @@ func Query(ctx context.Context, domain, mode string, timeoutSeconds, retries int
 	var err error
 	for attempt := 0; attempt <= retries; attempt++ {
 		info, err = lookup(ctx, domain, mode)
-		if err == nil || errors.Is(err, lookuperror.ErrorWhoisNotFound) || errors.Is(err, lookuperror.ErrorNsNotFound) || ctx.Err() != nil {
+		if err == nil || errors.Is(err, lookuperror.ErrorQueueTimeout) || errors.Is(err, lookuperror.ErrorWhoisNotFound) || errors.Is(err, lookuperror.ErrorNsNotFound) || ctx.Err() != nil {
 			break
 		}
 		var netErr net.Error
@@ -132,7 +132,7 @@ func Query(ctx context.Context, domain, mode string, timeoutSeconds, retries int
 			// Deterministic proxy auth/protocol/ruleset errors will not recover on immediate retry.
 			break
 		}
-		if !errors.As(err, &netErr) && !errors.Is(err, lookuperror.ErrorWhoisTimeout) && !errors.Is(err, lookuperror.ErrorDnsTimeout) && !errors.Is(err, lookuperror.ErrorRateLimited) && !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.As(err, &netErr) && !errors.Is(err, lookuperror.ErrorWhoisTimeout) && !errors.Is(err, lookuperror.ErrorDnsTimeout) && !errors.Is(err, lookuperror.ErrorRateLimited) && !errors.Is(err, lookuperror.ErrorUpstreamUnavailable) && !errors.Is(err, context.DeadlineExceeded) {
 			break
 		}
 		if attempt < retries {
@@ -140,9 +140,13 @@ func Query(ctx context.Context, domain, mode string, timeoutSeconds, retries int
 			case <-ctx.Done():
 			case <-time.After(time.Duration(max(1, config.GetConfig().RetryInterval)) * time.Second):
 			}
+			if ctx.Err() != nil {
+				err = fmt.Errorf("%w: %w", lookuperror.ErrorRetryBudget, ctx.Err())
+				break
+			}
 		}
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
 		err = ctx.Err()
 	}
 	return Result(domain, info, err)
@@ -158,6 +162,7 @@ func Result(domain string, info lookupinfo.DomainInfo, err error) lookupinfo.Que
 		r.Status = "not_found"
 		r.RegisterStatus = "NotFound"
 	case errors.Is(err, lookuperror.ErrorNsNotFound):
+		r.ErrorCode = "no_delegation"
 		r.QueryError = "DNS has no delegation; registration status is unknown"
 	case err != nil:
 		r.Status = "error"
@@ -167,6 +172,25 @@ func Result(domain string, info lookupinfo.DomainInfo, err error) lookupinfo.Que
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, lookuperror.ErrorWhoisTimeout) || errors.Is(err, lookuperror.ErrorDnsTimeout) || (errors.As(err, &netErr) && netErr.Timeout()) {
 			r.Status = "timeout"
 			r.RegisterStatus = "Timeout"
+			r.ErrorCode = "upstream_timeout"
+		}
+		switch {
+		case errors.Is(err, lookuperror.ErrorQueueTimeout):
+			r.ErrorCode = "queue_timeout"
+		case errors.Is(err, lookuperror.ErrorRetryBudget) && r.Status == "timeout":
+			r.ErrorCode = "retry_budget_exhausted"
+		case errors.Is(err, lookuperror.ErrorRateLimited):
+			r.ErrorCode = "rate_limited"
+		case errors.Is(err, lookuperror.ErrorUpstreamUnavailable):
+			r.ErrorCode = "upstream_unavailable"
+		case errors.Is(err, lookuperror.ErrorNotSupportedTld):
+			r.ErrorCode = "unsupported_tld"
+		case errors.Is(err, lookuperror.ErrorNoParseRuleForTld), errors.Is(err, lookuperror.ErrorParseWhoisResponse), errors.Is(err, lookuperror.ErrorCustomizeApiWhoisResult):
+			r.ErrorCode = "parse_failed"
+		case errors.Is(err, lookuperror.ErrorReservedDomain):
+			r.ErrorCode = "reserved"
+		case r.Status != "timeout" && (errors.Is(err, lookuperror.ErrorConnectToProxy) || errors.Is(err, lookuperror.ErrorProxyNotConfigured)):
+			r.ErrorCode = "proxy_failed"
 		}
 		if errors.Is(err, lookuperror.ErrorReservedDomain) || errors.Is(err, lookuperror.ErrorNotSupportedTld) || errors.Is(err, lookuperror.ErrorNoParseRuleForTld) || errors.Is(err, lookuperror.ErrorParseWhoisResponse) {
 			r.Status = "unknown"
@@ -180,11 +204,15 @@ func Result(domain string, info lookupinfo.DomainInfo, err error) lookupinfo.Que
 			r.Status = "registered"
 			r.RegisterStatus = "Taken"
 		} else {
+			r.ErrorCode = "no_delegation"
 			r.QueryError = "DNS has no delegation; registration status is unknown"
 		}
 	case info.LookupType == constant.LookupTypeWhois || info.LookupType == constant.LookupTypeRDAP || info.CustomizedResult == constant.DomainRegisterStatusTaken:
 		r.Status = "registered"
 		r.RegisterStatus = "Taken"
+	}
+	if r.Status == "registered" {
+		r.Registrar = info.Registrar
 	}
 	r.CreatedDate = info.CreationDate
 	r.ExpiryDate = info.ExpiryDate

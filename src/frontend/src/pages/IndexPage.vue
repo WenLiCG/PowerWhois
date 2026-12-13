@@ -17,7 +17,7 @@
                 </header>
                 <nav class="workspace-nav-bar" aria-label="工作台导航">
                     <div class="workspace-nav-inner">
-                        <q-tabs :model-value="tab" @update:model-value="selectTab" align="left" inline-label no-caps
+                        <q-tabs :model-value="tab" @update:model-value="navigate" align="left" inline-label no-caps
                             active-color="primary" indicator-color="primary" narrow-indicator class="workspace-tabs" aria-label="功能">
                             <q-tab name="webCheck" icon="search" label="网页查询" />
                             <q-tab name="bulkCheck" icon="view_list" label="批量任务" />
@@ -28,7 +28,7 @@
                             :label="$q.screen.lt.sm ? undefined : adminLabel" :aria-label="adminLabel" :color="tab === 'setting' ? 'primary' : undefined">
                             <q-list class="account-options">
                                 <q-item-label header>{{ adminLabel }}</q-item-label>
-                                <q-item clickable @click="tab = 'setting'" :active="tab === 'setting'">
+                                <q-item clickable @click="navigate('setting')" :active="tab === 'setting'">
                                     <q-item-section avatar><q-icon name="tune" /></q-item-section><q-item-section>系统设置</q-item-section>
                                 </q-item>
                                 <q-separator />
@@ -40,12 +40,16 @@
                     </div>
                 </nav>
                 <main id="workspace-main" class="workspace-content" tabindex="-1">
+                    <q-banner v-if="webStore.restoredDraft && ['webCheck', 'typoCheck'].includes(tab)" inline-actions dense class="draft-notice">
+                        已恢复此标签页的查询草稿，未自动提交。
+                        <template #action><q-btn flat no-caps label="知道了" @click="webStore.restoredDraft = false" /></template>
+                    </q-banner>
                     <q-tab-panels v-model="tab" :key="Boolean(tokenStore.token)" keep-alive keep-alive-include="webCheck,typoCheck" class="bg-transparent">
                         <q-tab-panel name="webCheck"><WebCheck /></q-tab-panel>
-                        <q-tab-panel v-if="tokenStore.token" name="bulkCheck"><BulkCheck /></q-tab-panel>
+                        <q-tab-panel v-if="tokenStore.token" name="bulkCheck"><BulkCheck @review="reviewDomains" /></q-tab-panel>
                         <q-tab-panel v-if="tokenStore.token" name="typoCheck"><TypoCheck /></q-tab-panel>
                         <q-tab-panel v-if="!tokenStore.token" name="login"><AdminLogin :notice="loginNotice" @login-success="onLogin" /></q-tab-panel>
-                        <q-tab-panel v-if="tokenStore.token" name="setting"><AdminSetting @credentials-changed="credentialsChanged" /></q-tab-panel>
+                        <q-tab-panel v-if="tokenStore.token" name="setting"><AdminSetting ref="settingsPanel" @credentials-changed="credentialsChanged" /></q-tab-panel>
                     </q-tab-panels>
                 </main>
                 <footer class="workspace-footer">
@@ -59,6 +63,8 @@
 
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from "vue-router";
+import { typoTypes } from "src/utils/globalDefinition";
 import { useQuasar } from "quasar";
 import { api } from "boot/axios";
 import { getToken, getUsername, removeToken } from "src/utils/tokenHandler";
@@ -79,6 +85,12 @@ defineOptions({
 
 const $q = useQuasar();
 const tokenStore = useTokenStore();
+const webStore = useWebStore();
+const settingsPanel = ref(null);
+const router = useRouter();
+const route = useRoute();
+const draftKey = "powerwhois-draft";
+const draftUnsaved = ref(false);
 const settingStore = useSettingStore();
 const tab = ref("webCheck");
 const loginNotice = ref("");
@@ -86,6 +98,32 @@ let afterLogin = "webCheck";
 const loggingOut = ref(false);
 
 const adminLabel = computed(() => (tokenStore.username ? `管理 (${tokenStore.username})` : "管理"));
+
+function mayLeaveSettings() {
+    return !settingsPanel.value?.dirty || window.confirm("系统设置尚未保存，确定放弃修改并离开？");
+}
+
+onBeforeRouteLeave(mayLeaveSettings);
+onBeforeRouteUpdate((to, from) => to.query.task === from.query.task || mayLeaveSettings());
+
+async function navigate(next) {
+    if (next === tab.value || !mayLeaveSettings()) return;
+    if (route.query.task != null && next !== "bulkCheck") {
+        await router.push({ query: {} });
+    }
+    selectTab(next);
+}
+
+function reviewDomains(domains) {
+    if (!tokenStore.token || webStore.busy || !Array.isArray(domains) || !domains.length || domains.length > settingStore.webCheckDomainLimit) {
+        $q.notify({ type: "warning", message: "请先完成当前操作，并检查域名数量后再转入。" });
+        return;
+    }
+    webStore.webDomainInput = domains.join("\n");
+    webStore.webQueryType = "whoisQuery";
+    webStore.restoredDraft = false;
+    navigate("webCheck");
+}
 
 function selectTab(next) {
     loginNotice.value = "";
@@ -105,16 +143,17 @@ function onLogin() {
     tab.value = afterLogin;
     afterLogin = "webCheck";
     getWebSettings();
-    $q.notify({ position: "top", type: "positive", message: "管理员登录成功" });
 }
 
 watch(
     () => tokenStore.token,
     (token, previous) => {
         if (token || !previous) return;
-        useWebStore().clearDomains();
+        webStore.clearDomains();
+        try { sessionStorage.removeItem(draftKey); } catch { /* Storage may be unavailable. */ }
         settingStore.clearSetting();
         if (tab.value !== "webCheck") {
+            if (route.query.task != null) afterLogin = "bulkCheck";
             tab.value = "login";
             if (!loginNotice.value) loginNotice.value = "管理会话已结束，请重新登录。";
         }
@@ -132,7 +171,7 @@ function credentialsChanged() {
 }
 
 async function logout() {
-    if (loggingOut.value) return;
+    if (loggingOut.value || !mayLeaveSettings()) return;
     loggingOut.value = true;
     try {
         await api.post("/admin/logout");
@@ -148,7 +187,8 @@ async function logout() {
     removeToken();
     open();
     tab.value = "webCheck";
-    $q.notify({ position: "top", type: "info", message: "已退出所有管理会话" });
+    if (route.query.task != null) router.replace({ query: {} });
+    $q.notify({ position: "bottom", type: "info", message: "已退出所有管理会话" });
 }
 
 function getWebSettings() {
@@ -160,7 +200,7 @@ function getWebSettings() {
                 settingStore.setSetting(response.data);
             } else {
                 $q.notify({
-                    position: "top",
+                    position: "bottom",
                     type: "info",
                     message: "服务器未返回配置参数"
                 });
@@ -169,21 +209,76 @@ function getWebSettings() {
         .catch(() => {
             if (token !== tokenStore.token) return;
             $q.notify({
-                position: "top",
+                position: "bottom",
                 type: "negative",
                 message: "获取配置参数失败"
             });
         });
 }
 
+watch(() => route.query.task, (id, previous) => {
+    if (id != null) selectTab("bulkCheck");
+    else if (previous != null) selectTab("webCheck");
+});
+
+const draftFields = ["webDomainInput", "webQueryType", "typoDomainInput", "typoQueryType", "typoRules", "typoSuffixes", "typoAdded"];
+
+function restoreDraft() {
+    let draft;
+    try {
+        draft = JSON.parse(sessionStorage.getItem(draftKey));
+    } catch {
+        return;
+    }
+    if (!draft) return;
+    for (const key of draftFields) {
+        const value = draft[key];
+        if (key.startsWith("typo") && !tokenStore.token) continue;
+        if (["typoRules", "typoSuffixes", "typoAdded"].includes(key)) {
+            if (!Array.isArray(value)) continue;
+            webStore[key] = value.filter((item) => typeof item === "string" &&
+                (key === "typoRules" ? Object.hasOwn(typoTypes, item) : /^[\p{L}\p{N}.-]+$/u.test(item)));
+        } else if (typeof value === "string") webStore[key] = value;
+    }
+    webStore.restoredDraft = Boolean(webStore.webDomainInput || webStore.typoDomainInput || webStore.typoSuffixes !== null);
+}
+
+watch(() => draftFields.map((key) => webStore[key]), () => {
+    try {
+        if (!webStore.webDomainInput && !webStore.typoDomainInput && webStore.typoSuffixes == null &&
+            webStore.typoRules.join(",") === "www,skipLetter,wrongHorizontalKey" && !webStore.typoAdded.length &&
+            webStore.webQueryType === "whoisQuery" && webStore.typoQueryType === "whoisQuery") {
+            sessionStorage.removeItem(draftKey);
+        } else {
+            const draft = Object.fromEntries(draftFields.map((key) => [key, webStore[key]]));
+            sessionStorage.setItem(draftKey, JSON.stringify(draft));
+        }
+        draftUnsaved.value = false;
+    } catch {
+        draftUnsaved.value = true;
+    }
+});
+
+function warnOnUnload(event) {
+    event.preventDefault();
+    event.returnValue = true;
+}
+watch(() => webStore.busy || draftUnsaved.value || settingsPanel.value?.dirty, (pending) => {
+    if (pending) window.addEventListener("beforeunload", warnOnUnload);
+    else window.removeEventListener("beforeunload", warnOnUnload);
+});
+
 onMounted(() => {
     getToken();
+    restoreDraft();
+    if (route.query.task != null) selectTab("bulkCheck");
     getUsername();
     if (status.value === "CLOSED") open();
     getWebSettings();
 });
 
 onBeforeUnmount(() => {
+    window.removeEventListener("beforeunload", warnOnUnload);
     close();
 });
 </script>

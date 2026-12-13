@@ -16,6 +16,9 @@ type DomainInfo struct {
 }
 
 type QueryResult struct {
+	RawResponseOmitted   bool     `json:"rawResponseOmitted,omitempty"`
+	Registrar            string   `json:"registrar,omitempty"`
+	ErrorCode            string   `json:"errorCode,omitempty"`
 	RawResponseTruncated bool     `json:"rawResponseTruncated,omitempty"`
 	RawResponseAvailable bool     `json:"rawResponseAvailable,omitempty"`
 	Status               string   `json:"status"`

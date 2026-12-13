@@ -4,6 +4,13 @@ import { date } from "quasar";
 export const useWebStore = defineStore("web", {
     state: () => ({
         domains: [],
+        queryTab: "webCheck",
+        submittedCount: 0,
+        pendingInputCount: 0,
+        typoRules: ["www", "skipLetter", "wrongHorizontalKey"],
+        typoSuffixes: null,
+        typoAdded: [],
+        restoredDraft: false,
         unCheckDomains: 0,
         unRegisterDomains: 0,
         checkedTakenDomains: 0,
@@ -27,6 +34,12 @@ export const useWebStore = defineStore("web", {
     }),
 
     getters: {
+        // This index depends only on membership, so updating a result never rebuilds it.
+        byTab: (state) => {
+            const rows = { webCheck: new Map(), typoCheck: new Map() };
+            for (const row of state.domains) rows[row.checkType].set(row.domain, row);
+            return rows;
+        },
         busy: (state) => !!state.pendingQuery || state.unCheckDomains > 0 || state.unRegisterDomains > 0,
         // The tab that owns the running query or registration; the other tab explains why it is locked.
         activeCheckType: (state) => {
@@ -45,7 +58,8 @@ export const useWebStore = defineStore("web", {
         setCheckingDomains(newDomains, checkType, typoType) {
             if (!newDomains.length) return;
             if (this.pendingQuery === "retry") {
-                const scope = this.pendingScope;
+                const scope = this.pendingScope || this.queryTab;
+                this.queryTab = scope;
                 const retryDomains = new Set(newDomains.map((domain) => domain.toLowerCase()));
                 for (const row of this.domains) {
                     if ((scope && row.checkType !== scope) || !retryDomains.has(row.domain)) continue;
@@ -56,6 +70,9 @@ export const useWebStore = defineStore("web", {
                     row.rawResponse = "";
                     row.status = null;
                     row.errorInfo = "";
+                    row.errorCode = "";
+                    row.registrar = "";
+                    row.rawDomainStatus = [];
                     row.createdDate = null;
                     row.expiryDate = null;
                     row.nameServer = null;
@@ -67,8 +84,10 @@ export const useWebStore = defineStore("web", {
                 this.pendingScope = null;
                 this.recount();
             } else {
+                this.queryTab = checkType;
                 // A new query replaces only its own tab's results; the other tab keeps its evidence.
                 if (this.pendingQuery === checkType) {
+                    if (checkType === "webCheck") this.submittedCount = this.pendingInputCount;
                     this.clearDomains(checkType);
                     this.rememberMode(checkType, this.pendingMode);
                 }
@@ -100,6 +119,10 @@ export const useWebStore = defineStore("web", {
                         rawResponse: "",
                         status: null,
                         errorInfo: "",
+                        errorCode: "",
+                        rawDomainStatus: [],
+                        registrar: "",
+                        auditId: "",
                         createdDate: null,
                         expiryDate: null,
                         nameServer: null,
@@ -115,68 +138,55 @@ export const useWebStore = defineStore("web", {
                 });
             }
         },
-        updateCheckResult(domainResult) {
-            for (let i = 0; i < this.domains.length; i++) {
-                if (this.domains[i].domain == domainResult.domain.toLowerCase() && !this.domains[i].isChecked) {
-                    this.domains[i].status = domainResult.registerStatus;
-                    this.domains[i].lookupType = domainResult.lookupType;
-                    this.domains[i].viaProxy = Boolean(domainResult.viaProxy);
-                    this.domains[i].source = domainResult.source || "";
-                    this.domains[i].queriedAt = domainResult.queriedAt || "";
-                    this.domains[i].rawResponse = domainResult.rawResponse || "";
-                    this.domains[i].errorInfo = domainResult.queryError;
-
-                    if (domainResult.registerStatus == "Taken") {
-                        if (domainResult.lookupType == "whois" || domainResult.lookupType == "rdap") {
-                            this.domains[i].createdDate = domainResult.createdDate ? date.formatDate(domainResult.createdDate, "YYYY-MM-DD") : "—";
-                            this.domains[i].expiryDate = domainResult.expiryDate ? date.formatDate(domainResult.expiryDate, "YYYY-MM-DD") : "—";
-                            this.domains[i].domainStatus = domainResult.domainStatus;
-                        }
-
-                        if (domainResult.nameServer && domainResult.nameServer.length > 0) {
-                            this.domains[i].nameServer = domainResult.nameServer.map((item) => item.toLowerCase());
-                        } else {
-                            this.domains[i].nameServer = ["N/A"];
-                        }
-
-                        this.checkedTakenDomains++;
-                    } else if (["NotFound", "Free"].includes(domainResult.registerStatus)) {
-                        this.checkedFreeDomains++;
-                    } else if (domainResult.registerStatus == "Unknown") {
-                        this.checkedUnknownDomains++;
-                    } else if (domainResult.registerStatus == "Timeout") {
-                        this.checkedTimeoutDomains++;
-                    } else if (domainResult.registerStatus == "Error") {
-                        this.domains[i].errorInfo = domainResult.queryError;
-                        this.checkedErrorDomains++;
-                    }
-
-                    this.domains[i].isChecked = true;
-                    this.unCheckDomains--;
+        updateCheckResult(result) {
+            const name = result.domain.toLowerCase();
+            const row = this.byTab[this.queryTab].get(name);
+            if (!row || row.isChecked) return;
+            row.status = result.registerStatus;
+            row.lookupType = result.lookupType;
+            row.viaProxy = Boolean(result.viaProxy);
+            row.source = result.source || "";
+            row.queriedAt = result.queriedAt || "";
+            row.rawResponse = result.rawResponse || "";
+            row.errorInfo = result.queryError;
+            row.errorCode = result.errorCode || "";
+            row.registrar = result.registrar || "";
+            row.rawDomainStatus = result.rawDomainStatus || [];
+            if (row.status === "Taken") {
+                if (["whois", "rdap"].includes(row.lookupType)) {
+                    row.createdDate = result.createdDate ? date.formatDate(result.createdDate, "YYYY-MM-DD") : "—";
+                    row.expiryDate = result.expiryDate ? date.formatDate(result.expiryDate, "YYYY-MM-DD") : "—";
+                    row.domainStatus = result.domainStatus;
                 }
-            }
+                row.nameServer = result.nameServer?.length ? result.nameServer.map((item) => item.toLowerCase()) : ["N/A"];
+                this.checkedTakenDomains++;
+            } else if (["NotFound", "Free"].includes(row.status)) this.checkedFreeDomains++;
+            else if (row.status === "Unknown") this.checkedUnknownDomains++;
+            else if (row.status === "Timeout") this.checkedTimeoutDomains++;
+            else if (row.status === "Error") this.checkedErrorDomains++;
+            row.isChecked = true;
+            this.unCheckDomains--;
         },
         setRegisteringDomains(domains) {
-            domains.forEach((domain) => {
-                for (let i = 0; i < this.domains.length; i++) {
-                    if (this.domains[i].domainID == domain.domainID) {
-                        this.domains[i].selectedRegister = true;
-                        this.domains[i].registerStatus = null;
-                        this.domains[i].registerRawResponse = null;
-                        this.unRegisterDomains++;
-                    }
-                }
-            });
+            const ids = new Set(domains.map((row) => row.domainID));
+            for (const row of this.domains) {
+                if (!ids.has(row.domainID)) continue;
+                row.selectedRegister = true;
+                row.registerStatus = null;
+                row.registerRawResponse = null;
+                row.auditId = "";
+                this.unRegisterDomains++;
+            }
         },
-        updateRegisterResult(registerResult) {
-            for (let i = 0; i < this.domains.length; i++) {
-                if (this.domains[i].domain == registerResult.domainName && this.domains[i].selectedRegister) {
-                    if (this.domains[i].registerStatus == null) {
-                        this.domains[i].registerStatus = registerResult.registerStatus;
-                        this.domains[i].registerRawResponse = registerResult.rawResponse;
-                        this.unRegisterDomains--;
-                    }
-                }
+        updateRegisterResult(result) {
+            for (const rows of Object.values(this.byTab)) {
+                const row = rows.get(result.domainName);
+                if (!row?.selectedRegister || row.registerStatus != null) continue;
+                row.registerStatus = result.registerStatus;
+                row.registerRawResponse = result.rawResponse;
+                row.auditId = result.auditId || "";
+                this.unRegisterDomains--;
+                break;
             }
         },
         recount() {
@@ -227,6 +237,11 @@ export const useWebStore = defineStore("web", {
             if (checkType) this.resultModes[checkType] = [];
             else {
                 this.resultModes = { webCheck: [], typoCheck: [] };
+                this.typoRules = ["www", "skipLetter", "wrongHorizontalKey"];
+                this.typoSuffixes = null;
+                this.typoAdded = [];
+                this.restoredDraft = false;
+                this.submittedCount = 0;
                 this.webDomainInput = "";
                 this.typoDomainInput = "";
                 this.webQueryType = "whoisQuery";

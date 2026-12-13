@@ -102,6 +102,17 @@ func TestRegistrationPersistsIntentAndBlocksDuplicateSubmission(t *testing.T) {
 		w.Write([]byte("SUCCESS"))
 	}))
 	defer server.Close()
+	// Historical fixed templates must not even acquire an order guard.
+	if e := os.WriteFile(path, []byte("registerApis:\n  - apiName: fixed\n    apiUrl: "+server.URL+"/fixed\n    concurrencyLimit: 1\n    successText: [OK]\n    failText: [NO]\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := config.Load(path); e != nil {
+		t.Fatal(e)
+	}
+	SetupLimiter()
+	if result, e := RegisterContext(context.Background(), "example.com", "fixed"); e == nil || result.AuditID != "" || calls.Load() != 0 {
+		t.Fatal("submitted an invalid template", result, e)
+	}
 	c := config.GetConfig()
 	c.RegisterApis = []config.RegisterApi{{ApiName: "fixture", ApiUrl: server.URL + "/?domain={domain}", SuccessText: []string{"SUCCESS"}, FailText: []string{"FAILED"}, ConcurrencyLimit: 1}}
 	if e := config.UpdateConfig(c); e != nil {

@@ -8,6 +8,8 @@ const source = fs.readFileSync(new URL('../src/components/BulkCheck.vue', import
 const code = source.slice(source.indexOf('function showError('), source.indexOf('async function control('));
 function fixture() {
   const ctx = {
+    taskName:{value:""},evidence:{value:"all"},createOpen:{value:false},features:{value:[]},historyNext:{value:-1},missingIDs:{value:[]}, firstLoad:false,
+    linkedID:()=>null,router:{push(){}},details:{value:null},transfer:{value:null},speedText:{value:""},samples:[],statusParam:{value:""},lastResultKey:"",
     error: {value: ''}, refreshError: {value: ''}, refreshing: {value: false}, creating: {value: false},
     selectedID: {value: 'prior-task'}, task: {value: {id: 'prior-task'}}, tasks: {value: []},
     results: {value: []}, resultOffset: {value: 0}, resultOffsets: {value: [0]}, nextResultOffset: {value: -1},

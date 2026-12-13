@@ -18,7 +18,7 @@ export const { status, send, open, close } = useWebSocket(wsUrl.href, {
     },
     onConnected: (ws) => {
         const token = getToken();
-        if (token) ws.send(JSON.stringify({ event: "adminAuth", data: token }));
+        if (token) ws.send(JSON.stringify({ event: "adminAuth", data: token, legacyBulk: false }));
     },
     onDisconnected: () => {
         webStore.interruptQueries();
@@ -40,7 +40,7 @@ export const { status, send, open, close } = useWebSocket(wsUrl.href, {
                 break;
             case "webCheckStopped":
                 webStore.stopQueries();
-                Notify.create({ position: "top", type: "info", message: "已停止查询，已完成的结果已保留" });
+                Notify.create({ position: "bottom", type: "info", message: "已停止查询，已完成的结果已保留" });
                 break;
             case "typoResult":
                 webStore.setCheckingDomains(msgObj.data.domains, "typoCheck", msgObj.data.typoType);
@@ -63,11 +63,11 @@ export const { status, send, open, close } = useWebSocket(wsUrl.href, {
                     webStore.pendingScope = null;
                 }
                 Notify.create({
-                    position: "top",
+                    position: "bottom",
                     type: "negative",
                     message: "错误: " + msgObj.data,
                     progress: true,
-                    timeout: 10000,
+                    timeout: 5000,
                     actions: [{ label: "确定", color: "white" }]
                 });
                 break;
@@ -82,8 +82,9 @@ export function submitQuery(event, data, retryScope = null) {
         webStore.pendingQuery = retryScope ? "retry" : event;
         webStore.pendingScope = retryScope || event;
         webStore.pendingMode = data.queryType || null;
+        webStore.pendingInputCount = data.domains?.length || 0;
     } else {
-        Notify.create({ position: "top", type: "warning", message: "连接已断开，请重连后再提交查询。" });
+        Notify.create({ position: "bottom", type: "warning", message: "连接已断开，请重连后再提交查询。" });
     }
 }
 

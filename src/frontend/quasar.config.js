@@ -2,7 +2,7 @@ import { defineConfig } from "#q-app";
 export default defineConfig((ctx) => ({
     boot: ["axios", "rules"],
     css: ["app.css"],
-    extras: ["fontawesome-v6", "material-icons"],
+    extras: ["material-icons"],
     build: {
         vueRouterMode: "history",
         alias: { src: ctx.appPaths.srcDir, boot: ctx.appPaths.resolve.src("boot"), pages: ctx.appPaths.resolve.src("pages") }
@@ -16,5 +16,5 @@ export default defineConfig((ctx) => ({
             "/app/ws": { target: "ws://127.0.0.1:8080", ws: true }
         }
     },
-    framework: { lang: "zh-CN", plugins: ["Notify", "Dialog"] }
+    framework: { config: { notify: { timeout: 3000, position: "bottom", group: true } }, lang: "zh-CN", plugins: ["Notify", "Dialog"] }
 }));

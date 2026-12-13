@@ -26,7 +26,10 @@ func Generate(r Request) (Result, error) {
 	if len(r.Types) > 8 || len(r.TLDs) > 100 {
 		return out, fmt.Errorf("too many typo types or suffixes")
 	}
-	t := Typo{Domain: domain}
+	t, err := splitDomain(domain)
+	if err != nil {
+		return out, err
+	}
 	methods := map[string]func() []string{"www": t.TypeWww, "skipLetter": t.TypeSkipLetter, "doubleLetter": t.TypeDoubleLetter, "reverseLetter": t.TypeReverseLetter, "insertedLetter": t.TypeInsertedLetter, "wrongHorizontalKey": t.TypeWrongHorizontalKey, "wrongVerticalKey": t.TypeWrongVerticalKey, "customizedReplace": t.TypeCustomizedReplace}
 	for _, kind := range r.Types {
 		f, ok := methods[kind]

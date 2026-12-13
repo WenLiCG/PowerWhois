@@ -49,6 +49,7 @@ return 1
 
 const saveScript = writeGuard + `
 check(KEYS[2],'string'); check(KEYS[3],'zset')
+if redis.call('EXISTS',KEYS[2])==0 then return -1 end
 local result=redis.pcall('SET',KEYS[2],ARGV[2])
 if type(result)=='table' and result.err then return redis.error_reply('cannot save task') end
 if ARGV[3]=='queued' then return redis.call('ZADD',KEYS[3],ARGV[5],ARGV[4]) end
@@ -57,6 +58,7 @@ return redis.call('ZREM',KEYS[3],ARGV[4])
 
 const resultScript = writeGuard + `
 check(KEYS[2],'hash'); check(KEYS[3],'hash')
+if KEYS[4] and redis.call('EXISTS',KEYS[4])==0 then return redis.error_reply('missing task metadata') end
 if redis.call('HEXISTS',KEYS[2],ARGV[2])==1 then return 0 end
 local count=redis.call('HGET',KEYS[3],ARGV[4])
 if count and (not tonumber(count) or tonumber(count)<0 or tonumber(count)>=1000000) then return redis.error_reply('invalid task count') end

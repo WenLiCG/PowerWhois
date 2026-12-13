@@ -3,6 +3,7 @@ package dnslib
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"strings"
@@ -77,6 +78,10 @@ func lookupTldNsCache(tld string) ([]string, bool) {
 }
 
 func NsCheckContext(ctx context.Context, domain string) (lookupinfo.DomainInfo, error) {
+	return resolveNS(ctx, domain, func(server string) string { return net.JoinHostPort(strings.TrimSuffix(server, "."), "53") })
+}
+
+func resolveNS(ctx context.Context, domain string, address func(string) string) (lookupinfo.DomainInfo, error) {
 	log.Debugf("Resolving NS record for domain %s", domain)
 
 	domainInfo := lookupinfo.DomainInfo{
@@ -90,9 +95,8 @@ func NsCheckContext(ctx context.Context, domain string) (lookupinfo.DomainInfo, 
 		return domainInfo, err
 	}
 	defer release()
-	// Apply per-attempt DNS timeout only after acquiring a concurrency slot.
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.DnsTimeout)*time.Second)
-	defer cancel()
+	// Charge exchanges across all referral levels, excluding local rate waits.
+	remaining := time.Duration(cfg.DnsTimeout) * time.Second
 	var lastErr error
 	answered := false
 
@@ -131,12 +135,12 @@ func NsCheckContext(ctx context.Context, domain string) (lookupinfo.DomainInfo, 
 		rawTrace += "│\n"
 		indent := strings.Repeat("│  ", level)
 		rawTrace += fmt.Sprintf("%s├─ Level %d: Query for %s\n", indent, level+1, domain)
-		rawTrace += fmt.Sprintf("%s├─ Got answer for: %s\n", indent, tld)
+		rawTrace += fmt.Sprintf("%s├─ Cached NS list for: %s\n", indent, tld)
 		rawTrace += fmt.Sprintf("%s├─ Found nameservers: \n", indent)
 		for _, ns := range nextNameservers {
 			rawTrace += fmt.Sprintf("%s│  ├─ %s\n", indent, ns)
 		}
-		rawTrace += fmt.Sprintf("%s└─ Via: %s\n", indent, nextNameservers[0])
+		rawTrace += fmt.Sprintf("%s└─ Cache hit\n", indent)
 		level++
 	}
 
@@ -148,24 +152,32 @@ func NsCheckContext(ctx context.Context, domain string) (lookupinfo.DomainInfo, 
 		rawTrace += "│\n"
 		rawTrace += fmt.Sprintf("%s├─ Level %d: Query for %s\n", indent, level+1, domain)
 
-		for idx, nameserver := range nextNameservers {
+		// Rotate the starting point independently for each zone, never the cached slice itself.
+		start := rand.IntN(len(nextNameservers))
+		for idx := range nextNameservers {
+			nameserver := nextNameservers[(start+idx)%len(nextNameservers)]
 			if ctx.Err() != nil {
 				break
 			}
-			domainInfo.Source = nameserver
+			if remaining <= 0 {
+				return domainInfo, context.DeadlineExceeded
+			}
 			if err := network.Wait(ctx, "dns", nameserver); err != nil {
 				return domainInfo, err
 			}
-			nsTimeout := perNameserverTimeout(ctx, len(nextNameservers)-idx, time.Duration(cfg.DnsTimeout)*time.Second)
+			domainInfo.Source = nameserver
+			started := time.Now()
+			nsTimeout := perNameserverTimeout(ctx, len(nextNameservers)-idx, remaining)
 			nsCtx, nsCancel := context.WithTimeout(ctx, nsTimeout)
 			dnsClient.Timeout = nsTimeout
-			response, _, err := dnsClient.ExchangeContext(nsCtx, msg, net.JoinHostPort(strutil.Trim(nameserver, "."), "53"))
+			response, _, err := dnsClient.ExchangeContext(nsCtx, msg, address(nameserver))
 			if err == nil && response != nil && response.Truncated {
 				tcp := *dnsClient
 				tcp.Net = "tcp"
-				response, _, err = tcp.ExchangeContext(nsCtx, msg, net.JoinHostPort(strutil.Trim(nameserver, "."), "53"))
+				response, _, err = tcp.ExchangeContext(nsCtx, msg, address(nameserver))
 			}
 			nsCancel()
+			remaining -= time.Since(started)
 			if err != nil {
 				lastErr = err
 				log.Debugf("Failed to query DNS for domain %s using nameserver %s: %s", domain, nameserver, err)
@@ -277,7 +289,7 @@ func NsCheckContext(ctx context.Context, domain string) (lookupinfo.DomainInfo, 
 func perNameserverTimeout(ctx context.Context, remainingServers int, fallback time.Duration) time.Duration {
 	rem := fallback
 	if deadline, ok := ctx.Deadline(); ok {
-		rem = time.Until(deadline)
+		rem = min(rem, time.Until(deadline))
 	}
 	if rem <= 0 {
 		return 100 * time.Millisecond

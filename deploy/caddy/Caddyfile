@@ -18,12 +18,14 @@
             Referrer-Policy same-origin
         }
         @bundle {
-            path /assets/*
+            path_regexp ^/assets/[^/]+-[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9]+$
             file
         }
         header @bundle Cache-Control "public, max-age=5184000, immutable"
         @page not path_regexp \.[^/]*$
         rewrite @page /index.html
+        @html path /index.html /
+        header @html Cache-Control "no-cache"
         file_server
     }
 }

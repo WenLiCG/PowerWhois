@@ -1,12 +1,11 @@
 package typo
 
 import (
-	"fmt"
 	"strings"
 
+	"golang.org/x/net/idna"
 	"typonamer/config"
 	"typonamer/log"
-	"typonamer/utils"
 
 	"github.com/duke-git/lancet/v2/strutil"
 )
@@ -128,243 +127,89 @@ var wrongVerticalAlphabetMap = map[string]string{
 	"0": "op",
 }
 
+// Generate supplies a normalized registrable domain. Edit characters, never Punycode bytes.
 type Typo struct {
-	Domain string `json:"domain"`
+	label  string
+	suffix string
 }
 
-func (t *Typo) TypeWww() []string {
-	// 添加www
-	return []string{
-		fmt.Sprintf("www%s", t.Domain),
-	}
+func splitDomain(domain string) (Typo, error) {
+	label, suffix, _ := strings.Cut(domain, ".")
+	label, err := idna.Lookup.ToUnicode(label)
+	return Typo{label: label, suffix: suffix}, err
 }
 
-func (t *Typo) TypeSkipLetter() []string {
-	// 跳过字母
-
-	domains := []string{}
-
-	_, suffix, err := utils.GetTld(t.Domain)
-	if err != nil || suffix == "" {
-		return domains
-	}
-
-	sld := utils.GetSld(t.Domain)
-	if sld == "" {
-		return domains
-	}
-
-	for i := range sld {
-		newDomain := fmt.Sprintf("%s%s.%s", sld[:i], sld[i+1:], suffix)
-		domains = append(domains, newDomain)
-	}
-
-	return domains
+func (t Typo) TypeWww() []string {
+	return []string{"www" + t.label + "." + t.suffix}
 }
 
-func (t *Typo) TypeDoubleLetter() []string {
-	// 添加重复字母
-
-	domains := []string{}
-
-	_, suffix, err := utils.GetTld(t.Domain)
-	if err != nil || suffix == "" {
-		return domains
+func (t Typo) TypeSkipLetter() []string {
+	out := []string{}
+	for i, c := range t.label {
+		out = append(out, t.label[:i]+t.label[i+len(string(c)):]+"."+t.suffix)
 	}
-
-	sld := utils.GetSld(t.Domain)
-	if sld == "" {
-		return domains
-	}
-
-	for i := range sld {
-		newDomain := fmt.Sprintf("%s%s%s.%s", sld[:i], string(sld[i]), sld[i:], suffix)
-		domains = append(domains, newDomain)
-	}
-
-	return domains
+	return out
 }
 
-func (t *Typo) TypeReverseLetter() []string {
-	domains := []string{}
-
-	_, suffix, err := utils.GetTld(t.Domain)
-	if err != nil || suffix == "" {
-		return domains
+func (t Typo) TypeDoubleLetter() []string {
+	out := []string{}
+	for i, c := range t.label {
+		out = append(out, t.label[:i]+string(c)+t.label[i:]+"."+t.suffix)
 	}
-
-	sld := utils.GetSld(t.Domain)
-	if sld == "" {
-		return domains
-	}
-
-	for i := range sld {
-		if i == 0 {
-			continue
-		}
-
-		// 获取相邻两个字母
-		letters := sld[i-1 : i+1]
-
-		// 交换相邻字母
-		reversedLetters := string(letters[1]) + string(letters[0])
-
-		// 构建新域名
-		newDomain := fmt.Sprintf("%s%s%s.%s", sld[:i-1], reversedLetters, sld[i+1:], suffix)
-
-		domains = append(domains, newDomain)
-	}
-
-	return domains
+	return out
 }
 
-func (t *Typo) TypeInsertedLetter() []string {
-	// 在字母周围插入字母
-
-	domains := []string{}
-
-	_, suffix, err := utils.GetTld(t.Domain)
-	if err != nil || suffix == "" {
-		return domains
+func (t Typo) TypeReverseLetter() []string {
+	out := []string{}
+	letters := []rune(t.label)
+	for i := 1; i < len(letters); i++ {
+		letters[i-1], letters[i] = letters[i], letters[i-1]
+		out = append(out, string(letters)+"."+t.suffix)
+		letters[i-1], letters[i] = letters[i], letters[i-1]
 	}
+	return out
+}
 
-	sld := utils.GetSld(t.Domain)
-	if sld == "" {
-		return domains
-	}
-
-	for i := range sld {
-		for key, value := range insertedLetterAlphabetMap {
-			if string(sld[i]) == key {
-				for _, item := range value {
-					// 在左边插入字母
-					leftDomain := fmt.Sprintf("%s%s%s.%s", sld[:i], string(item), sld[i:], suffix)
-					domains = append(domains, leftDomain)
-
-					// 在右边插入字母
-					rightDomain := fmt.Sprintf("%s%s%s.%s", sld[:i+1], string(item), sld[i+1:], suffix)
-					domains = append(domains, rightDomain)
-				}
+func (t Typo) keyVariants(keys map[string]string, insert bool) []string {
+	out := []string{}
+	for i, c := range t.label {
+		for _, k := range keys[string(c)] {
+			left, right := t.label[:i], t.label[i+len(string(c)):]+"."+t.suffix
+			if insert {
+				out = append(out, left+string(k)+string(c)+right, left+string(c)+string(k)+right)
+			} else {
+				out = append(out, left+string(k)+right)
 			}
 		}
 	}
+	return out
+}
 
+func (t Typo) TypeInsertedLetter() []string { return t.keyVariants(insertedLetterAlphabetMap, true) }
+func (t Typo) TypeWrongHorizontalKey() []string {
+	return t.keyVariants(wrongHorizontalAlphabetMap, false)
+}
+func (t Typo) TypeWrongVerticalKey() []string { return t.keyVariants(wrongVerticalAlphabetMap, false) }
+
+func (t Typo) TypeWrongTlds(tldList []string) []string {
+	domains := []string{}
+	for _, suffix := range tldList {
+		domains = append(domains, t.label+"."+strings.TrimPrefix(suffix, "."))
+	}
 	return domains
 }
 
-func (t *Typo) TypeWrongHorizontalKey() []string {
-	// 错误的水平按键
-
+func (t Typo) TypeCustomizedReplace() []string {
 	domains := []string{}
-
-	_, suffix, err := utils.GetTld(t.Domain)
-	if err != nil || suffix == "" {
-		return domains
-	}
-
-	sld := utils.GetSld(t.Domain)
-	if sld == "" {
-		return domains
-	}
-
-	for i := range sld {
-		for key, value := range wrongHorizontalAlphabetMap {
-			if string(sld[i]) == key {
-				for _, item := range value {
-					newDomain := fmt.Sprintf("%s%s%s.%s", sld[:i], string(item), sld[i+1:], suffix)
-					domains = append(domains, newDomain)
-				}
-			}
-		}
-	}
-
-	return domains
-}
-
-func (t *Typo) TypeWrongVerticalKey() []string {
-	// 错误的垂直按键
-
-	domains := []string{}
-
-	_, suffix, err := utils.GetTld(t.Domain)
-	if err != nil || suffix == "" {
-		return domains
-	}
-
-	sld := utils.GetSld(t.Domain)
-	if sld == "" {
-		return domains
-	}
-
-	for i := range sld {
-		for key, value := range wrongVerticalAlphabetMap {
-			if string(sld[i]) == key {
-				for _, item := range value {
-					newDomain := fmt.Sprintf("%s%s%s.%s", sld[:i], string(item), sld[i+1:], suffix)
-					domains = append(domains, newDomain)
-				}
-			}
-		}
-	}
-
-	return domains
-}
-
-func (t *Typo) TypeWrongTlds(tldList []string) []string {
-	// 错误的顶级域名
-
-	domains := []string{}
-
-	sld := utils.GetSld(t.Domain)
-	if sld == "" {
-		return domains
-	}
-
-	formattedTlds := utils.GetFormattedTlds(tldList)
-
-	for _, tld := range formattedTlds {
-		newDomain := fmt.Sprintf("%s.%s", sld, tld)
-		domains = append(domains, newDomain)
-	}
-
-	return domains
-}
-
-func (t *Typo) TypeCustomizedReplace() []string {
-	// 自定义替换
-
-	domains := []string{}
-
-	cfg := config.GetConfig()
-
-	_, suffix, err := utils.GetTld(t.Domain)
-	if err != nil || suffix == "" {
-		return domains
-	}
-
-	sld := utils.GetSld(t.Domain)
-	if sld == "" {
-		return domains
-	}
-
-	if len(cfg.TypoCustomizedReplaces) == 0 {
-		return domains
-	}
-
-	for _, item := range cfg.TypoCustomizedReplaces {
+	for _, item := range config.GetConfig().TypoCustomizedReplaces {
 		replaceItems := strutil.SplitAndTrim(item, ":")
-		if len(replaceItems) != 2 {
+		if len(replaceItems) != 2 || replaceItems[0] == "" {
 			log.Errorf("Wrong typo customized replaces item: %s", item)
 			continue
 		}
-
-		newSld := strings.ReplaceAll(sld, replaceItems[0], replaceItems[1])
-
-		if newSld != sld {
-			newDomain := fmt.Sprintf("%s.%s", newSld, suffix)
-			domains = append(domains, newDomain)
+		if next := strings.ReplaceAll(t.label, replaceItems[0], replaceItems[1]); next != t.label {
+			domains = append(domains, next+"."+t.suffix)
 		}
 	}
-
 	return domains
 }

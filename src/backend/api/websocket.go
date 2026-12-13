@@ -25,8 +25,9 @@ type clientInfo struct {
 	Token        string
 }
 type MessageObject struct {
-	Event string          `json:"event"`
-	Data  json.RawMessage `json:"data"`
+	LegacyBulk *bool           `json:"legacyBulk,omitempty"`
+	Event      string          `json:"event"`
+	Data       json.RawMessage `json:"data"`
 }
 type WebCheck struct {
 	QueryType string   `json:"queryType"`
@@ -100,7 +101,7 @@ func onMessage(ep *socketio.EventPayload) {
 			return
 		}
 		c.Token = token
-		if validAdminToken(token) {
+		if validAdminToken(token) && (m.LegacyBulk == nil || *m.LegacyBulk) {
 			scheduler.BulkCheckAddKws(ep.Kws, func() bool { return validAdminToken(token) })
 		} else {
 			scheduler.BulkCheckRemoveKws(ep.Kws)
