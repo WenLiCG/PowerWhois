@@ -6,7 +6,7 @@
 
 ## 从源码构建
 
-Go 1.27.4、Node.js 24、npm、Redis 7。Linux/WSL 的 Redis 用于自动化测试，Windows 可运行编译出的客户端。Go 会根据 go.mod 自动下载需要的工具链；锁定依赖在 go.sum/package-lock.json。
+Go 1.27.5、Node.js 24、npm、Redis 7。Linux/WSL 的 Redis 用于自动化测试，Windows 可运行编译出的客户端。Go 会根据 go.mod 自动下载需要的工具链；锁定依赖在 go.sum/package-lock.json。
 
 ```sh
 cd src

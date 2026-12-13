@@ -44,7 +44,7 @@ Compose 从源码构建后端和网页。后端容器使用 UID 10001，保存�
 
 ## Linux 原生部署
 
-安装 Go 1.27.4、Node.js 24、npm、make 和 Redis。在仓库根目录依次执行 `make -C src setup` 和 `make -C src all`。后端、CLI 与 MCP 二进制在 `dist/backend/`，网页在 `src/frontend/dist/spa/`。部署指南包含 Redis、私有环境文件、`POWERWHOIS_WEB_ROOT`、systemd 服务，以及已有实例的备份和迁移步骤。 [原生部署、升级与回滚](docs/DEPLOYMENT.md)
+安装 Go 1.27.5、Node.js 24、npm、make 和 Redis。在仓库根目录依次执行 `make -C src setup` 和 `make -C src all`。后端、CLI 与 MCP 二进制在 `dist/backend/`，网页在 `src/frontend/dist/spa/`。部署指南包含 Redis、私有环境文件、`POWERWHOIS_WEB_ROOT`、systemd 服务，以及已有实例的备份和迁移步骤。 [原生部署、升级与回滚](docs/DEPLOYMENT.md)
 
 ## 使用文档
 

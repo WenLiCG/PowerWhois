@@ -41,7 +41,7 @@ Open `http://127.0.0.1:8080` and sign in with the administrator credentials. The
 
 ## Native deployment
 
-On Linux, install Go 1.27.4, Node.js 24, npm, make and Redis. From the repository root run `make -C src setup` followed by `make -C src all`. The binaries are in `dist/backend/` and the built Web UI is in `src/frontend/dist/spa/`. The deployment guide covers Redis configuration, the private environment file, `POWERWHOIS_WEB_ROOT`, the included systemd unit, and backup and migration steps for existing installations. [Native deployment, upgrades and rollback](docs/DEPLOYMENT.md)
+On Linux, install Go 1.27.5, Node.js 24, npm, make and Redis. From the repository root run `make -C src setup` followed by `make -C src all`. The binaries are in `dist/backend/` and the built Web UI is in `src/frontend/dist/spa/`. The deployment guide covers Redis configuration, the private environment file, `POWERWHOIS_WEB_ROOT`, the included systemd unit, and backup and migration steps for existing installations. [Native deployment, upgrades and rollback](docs/DEPLOYMENT.md)
 
 ## Documentation
 
