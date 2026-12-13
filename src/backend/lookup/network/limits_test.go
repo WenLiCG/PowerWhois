@@ -139,8 +139,9 @@ func TestAcquireWakesImmediatelyOnRelease(t *testing.T) {
 			t.Errorf("waiter failed: %v", err)
 			return
 		}
-		acquired <- time.Now()
-		rel()
+		at := time.Now()
+		rel() // Return the shared slot before the next test can start.
+		acquired <- at
 	}()
 	time.Sleep(15 * time.Millisecond)
 	releasedAt := time.Now()
