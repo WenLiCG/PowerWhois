@@ -640,6 +640,10 @@ async function createTask() {
             submissionBody = serialized;
         }
         const { data } = await api.post("/v1/tasks", body, { headers: { "Idempotency-Key": submissionKey }, timeout: 60000 });
+        const n = domains.length, m = data?.total;
+        if (Number.isInteger(m) && m > 0 && m < n) {
+            $q.notify({ type: "info", message: `提交 ${n} 条非空记录，按主域合并 ${n - m} 条，本次任务共 ${m} 个域名` });
+        }
         selectedID.value = data.id;
         file.value = null;
         taskName.value = "";
