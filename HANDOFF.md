@@ -8,6 +8,8 @@
 - 复验时用 5 行非空输入，依次填入 `EXAMPLE.com`、`sub.example.com`、`example.net`、`EXAMPLE.com`、`example.org`，行间可插入空行。任务总数应为 3，提示合并 2 条。切换到网页查询再返回，任务应保留且不重复提示。
 - 隔离环境通过上传专项 4 项、Go 检查与竞态测试、构建及 Redis 模拟验收。前端 `npm test` 通过 33 项，缺少 563807 行原始 TXT 的 1 项可选用例跳过。`npm run lint` 和 `npm run build` 通过。
 - 用本次构建和模拟接口在 Chromium 验证 5 个场景。覆盖 1440 像素宽度下的 202 新建、390 像素宽度下的网络中断后同键 200 重试、总数相等、总数类型异常、400 失败后保留文件及错误行号。未做手机真机或生产验收。
+- 推送后，[首次 CI](https://github.com/WenLiCG/PowerWhois/actions/runs/50623631041) 在前端依赖审计失败。仅更新 [前端锁文件](src/frontend/package-lock.json)，将 [Vite](https://github.com/vitejs/vite/security/advisories/GHSA-p4f5-76q4-ffq7) 固定到 8.3.7、Rolldown 及平台包固定到 1.2.18，并将 Windows 构建链中的 [cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) 固定到 7.1.2。保留原有依赖声明和 CI 检查。
+- 修复后从锁文件重新安装并通过上述前端回归和 5 项浏览器模拟。`npm audit --omit=dev` 输出 0 项。全量审计仍有 5 项中风险报告，均在 ESLint 的开发依赖链中。迁移 ESLint 需要单独验证配置兼容性。
 - 如需撤回提示，单独回退 `10c003d5` 并重新构建前端即可，无需修改后端或 Redis。
 
 ## 历史交付 · 2026-12-13 查询、批量复核与恢复
