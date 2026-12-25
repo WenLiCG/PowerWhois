@@ -42,7 +42,7 @@ test('older servers without count headers retain cursor pagination', async () =>
 test('completed exports verify coverage, filtering and cursors', async () => {
   const full = {state:'completed',id:'parent',total:2};
   const verified = (n=1) => {
-    const p = page(n,2,-1,'completed');
+    const p = page(n,2,-1,'completed','Domain,Message\n' + ['a.com,ok\n','b.com,ok\n'].slice(0,n).join(''));
     Object.assign(p.headers,{'x-task-total':'2','x-export-verified':'page','x-export-consistency':'complete'});
     return p;
   };
